@@ -1696,6 +1696,130 @@ async function processAVSegmentsWithFastStream(
   }
 }
 
+// Extract or remux audio-only track from segments or a single media blob into .m4a
+async function processAudioOnlySegments(
+  segments,
+  fileName,
+  totalDuration = null,
+  options = {}
+) {
+  debugLog(`🔍 Processing ${segments.length} segments for audio-only (.m4a) output`);
+
+  const baseFileName = fileName.replace(/\.(webm|mkv|avi|ts|mp4|m4a|aac|mp3)$/i, "");
+  const outputFileName = `${baseFileName}.m4a`;
+
+  const segmentBuffers = segments.map((segment) => {
+    const outer = segment && typeof segment === "object" && "data" in segment ? segment.data : segment;
+    const inner = outer && typeof outer === "object" && "data" in outer ? outer.data : outer;
+    return inner ?? outer ?? segment;
+  });
+
+  if (segmentBuffers.length === 0) {
+    throw new Error("No segments available for audio extraction");
+  }
+
+  const firstBytes = toUint8Array(segmentBuffers[0]);
+  const isMp4OrFmp4 =
+    Boolean(options.isSingleMediaFile) ||
+    options.streamFormat === "fmp4" ||
+    options.streamFormat === "mp4" ||
+    isSegmentFMP4(firstBytes) ||
+    containsMP4Box(firstBytes, "ftyp") ||
+    containsMP4Box(firstBytes, "moov");
+
+  let mp4InputBlob = null;
+  if (isMp4OrFmp4) {
+    mp4InputBlob = new Blob(segmentBuffers, {
+      type: options.isSingleMediaFile ? "video/mp4" : "audio/mp4",
+    });
+    debugLog(`🔍 Built MP4/fMP4 input blob for audio extraction: ${(mp4InputBlob.size / 1024 / 1024).toFixed(2)} MB`);
+  } else {
+    // TS / ADTS AAC / MP3 segments: transmux to MP4 first via SimpleHLS2MP4Converter
+    const converter = new SimpleHLS2MP4Converter({
+      onProgress: (progress) => {
+        const progressPercent = (progress * 100).toFixed(1);
+        if (progressPercent % 10 === 0 || progressPercent == 100) {
+          debugLog(`🔍 Audio transmux progress: ${progressPercent}%`);
+        }
+      },
+    });
+    try {
+      const transmuxed = await converter.convertSegments(segmentBuffers, {
+        videoCodec: options.hasVideoTrack === false ? "" : "avc1.42E01E",
+        audioCodec: "mp4a.40.2",
+        totalDuration: totalDuration,
+        duration: totalDuration || segmentBuffers.length * 2,
+      });
+      if (transmuxed && (transmuxed.audioBlob || transmuxed instanceof Blob)) {
+        mp4InputBlob = transmuxed.audioBlob instanceof Blob ? transmuxed.audioBlob : transmuxed;
+      }
+    } finally {
+      converter.destroy();
+    }
+  }
+
+  if (!mp4InputBlob || mp4InputBlob.size === 0) {
+    throw new Error("NO_AUDIO_TRACK: Could not build audio stream");
+  }
+
+  try {
+    const {
+      Input,
+      Output,
+      Conversion,
+      ALL_FORMATS,
+      BlobSource,
+      Mp4OutputFormat,
+      StreamTarget,
+    } = await import("./modules/mediabunny/dist/modules/src/index.js");
+
+    const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(mp4InputBlob) });
+    const audioTrack = await input.getPrimaryAudioTrack();
+    if (!audioTrack) {
+      throw new Error("NO_AUDIO_TRACK: This video does not contain an audio track.");
+    }
+
+    const ofAudio = await opfsCreateWritableFile(`${baseFileName || "vimeo-audio"}.m4a`);
+    const bridge = new WritableStream({
+      async write(chunk) {
+        await ofAudio.writable.write({ type: "write", position: chunk.position >>> 0, data: chunk.data });
+      },
+      async close() { try { await ofAudio.writable.close(); } catch (_) {} },
+      async abort() { try { await ofAudio.writable.abort(); } catch (_) {} },
+    });
+    const output = new Output({
+      format: new Mp4OutputFormat({ fastStart: "in-memory" }),
+      target: new StreamTarget(bridge, { chunked: true, chunkSize: 2 ** 24 }),
+    });
+    const conv = await Conversion.init({
+      input,
+      output,
+      video: { discard: true },
+      subtitle: { discard: true },
+    });
+    await conv.execute();
+    const outBlob = await ofAudio.handle.getFile();
+    if (outBlob && outBlob.size > 0) {
+      downloadBlob(outBlob, outputFileName);
+      debugLog(`🔍 ✅ Audio-only M4A download initiated for ${outputFileName} (${(outBlob.size / 1024 / 1024).toFixed(2)} MB)`);
+      return { fileName: outputFileName, size: outBlob.size, success: true };
+    }
+  } catch (err) {
+    if (String(err?.message || "").includes("NO_AUDIO_TRACK")) {
+      throw err;
+    }
+    debugLog(`⚠️ MediaBunny audio-only remux failed, checking fallback: ${err?.message || err}`);
+    if (options.isSingleMediaFile) {
+      throw err;
+    }
+  }
+
+  // Fallback for pure audio fMP4/TS when MediaBunny rewrap fails
+  downloadBlob(mp4InputBlob, outputFileName);
+  debugLog(`🔍 ✅ Audio-only fallback M4A download initiated for ${outputFileName}`);
+  return { fileName: outputFileName, size: mp4InputBlob.size, success: true };
+}
+
 // HLS segments merge using FastStream
 async function mergeSegmentsWithFastStream(request) {
   debugLog("🔄 Starting FastStream segments merge...");
@@ -1710,6 +1834,8 @@ async function mergeSegmentsWithFastStream(request) {
     streamFormat,
     sourceUrl,
     manifestContent,
+    audioOnly,
+    isSingleMediaFile,
   } = request;
 
   console.log("🕐 FastStream received totalDuration:", totalDuration);
@@ -1730,17 +1856,25 @@ async function mergeSegmentsWithFastStream(request) {
       throw new Error("No segments found");
     }
 
-    const result = await processSegmentsWithFastStream(
-      segments,
-      fileName,
-      totalDuration,
-      {
-        isDASH: isDashStream,
-        streamFormat: streamFormat,
-        sourceUrl: sourceUrl,
-        manifestContent: manifestContent,
-      }
-    );
+    const result = audioOnly
+      ? await processAudioOnlySegments(segments, fileName, totalDuration, {
+          isDASH: isDashStream,
+          streamFormat: streamFormat,
+          sourceUrl: sourceUrl,
+          manifestContent: manifestContent,
+          isSingleMediaFile: !!isSingleMediaFile,
+        })
+      : await processSegmentsWithFastStream(
+          segments,
+          fileName,
+          totalDuration,
+          {
+            isDASH: isDashStream,
+            streamFormat: streamFormat,
+            sourceUrl: sourceUrl,
+            manifestContent: manifestContent,
+          }
+        );
 
     debugLog("🔍 ✅ FastStream merge completed successfully");
 

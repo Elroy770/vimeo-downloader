@@ -26,6 +26,12 @@ document.addEventListener("DOMContentLoaded", () => {
   const videoList = document.getElementById("videoList");
   const qualitySection = document.getElementById("qualitySection");
   const qualitySelect = document.getElementById("qualitySelect");
+  const extraDownloadsSection = document.getElementById("extraDownloadsSection");
+  const downloadAudioBtn = document.getElementById("downloadAudioBtn");
+  const subtitleSection = document.getElementById("subtitleSection");
+  const subtitleSelectRow = document.getElementById("subtitleSelectRow");
+  const subtitleSelect = document.getElementById("subtitleSelect");
+  const downloadSubtitlesBtn = document.getElementById("downloadSubtitlesBtn");
   const progressContainer = document.getElementById("progress");
   const progressFill = document.getElementById("progressFill");
   const progressText = document.getElementById("progressText");
@@ -44,6 +50,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let downloadInProgress = false;
   let lastDownloadId = null;
   let currentQualityOptions = [];
+  let currentTextTracks = [];
   let updateNoticeVersion = null;
   let hasDownloadAccess = false;
   let hasActiveDownload = false;
@@ -188,9 +195,32 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch {}
   }
 
+  function canDownloadAudio(videoInfo) {
+    if (!videoInfo) return false;
+    if (videoInfo.hasAudio === false) return false;
+    if (videoInfo.hasAudio === true) return true;
+    return Boolean(
+      videoInfo.hlsUrl ||
+        videoInfo.dashUrl ||
+        videoInfo.playlistJsonUrl ||
+        (Array.isArray(videoInfo.playlistQualities) && videoInfo.playlistQualities.length > 0) ||
+        (Array.isArray(videoInfo.progressiveUrls) && videoInfo.progressiveUrls.length > 0) ||
+        (Array.isArray(videoInfo.files) && videoInfo.files.length > 0) ||
+        (Array.isArray(videoInfo.download) && videoInfo.download.length > 0) ||
+        videoInfo.config?.request?.files
+    );
+  }
+
   function updateDownloadActionAvailability() {
     try { downloadBtn.classList.remove("hidden"); } catch {}
-    downloadBtn.disabled = !hasDownloadAccess || downloadInProgress || !currentVideoInfo;
+    const baseDisabled = !hasDownloadAccess || downloadInProgress || !currentVideoInfo;
+    downloadBtn.disabled = baseDisabled;
+    if (downloadAudioBtn) {
+      downloadAudioBtn.disabled = baseDisabled || !canDownloadAudio(currentVideoInfo);
+    }
+    if (downloadSubtitlesBtn) {
+      downloadSubtitlesBtn.disabled = baseDisabled || currentTextTracks.length === 0;
+    }
   }
 
   async function queryBackgroundDownloadState() {
@@ -554,6 +584,7 @@ document.addEventListener("DOMContentLoaded", () => {
     console.log("🎯 About to populate quality dropdown...");
     populateQualityDropdown(videoInfo);
     updateDisplayedQuality();
+    populateExtraDownloadOptions(videoInfo);
     // Ensure the download button is visible/enabled after a specific selection
     try { downloadBtn.classList.remove("hidden"); } catch {}
     updateDownloadActionAvailability();
@@ -561,11 +592,82 @@ document.addEventListener("DOMContentLoaded", () => {
     showStatus("Video info extracted. Ready to download.", "success");
   }
 
+  function populateExtraDownloadOptions(videoInfo) {
+    const showAudio = canDownloadAudio(videoInfo);
+    if (downloadAudioBtn) {
+      downloadAudioBtn.classList.toggle("hidden", !showAudio);
+    }
+
+    currentTextTracks = Array.isArray(videoInfo?.textTracks)
+      ? videoInfo.textTracks.filter((track) => track && track.url)
+      : [];
+
+    if (subtitleSelect) {
+      subtitleSelect.innerHTML = "";
+    }
+
+    if (subtitleSection && downloadSubtitlesBtn) {
+      const btnTextEl = downloadSubtitlesBtn.querySelector(".btn-text");
+      if (currentTextTracks.length === 0) {
+        subtitleSection.classList.add("hidden");
+        subtitleSelectRow?.classList.add("hidden");
+        if (btnTextEl) btnTextEl.textContent = "Download Subtitles";
+      } else if (currentTextTracks.length === 1) {
+        const track = currentTextTracks[0];
+        const option = document.createElement("option");
+        option.value = "0";
+        option.textContent = track.label || track.lang || "Subtitles";
+        subtitleSelect?.appendChild(option);
+        if (subtitleSelect) subtitleSelect.value = "0";
+        subtitleSelectRow?.classList.add("hidden");
+        subtitleSection.classList.remove("hidden");
+        const label = track.label || track.lang || "";
+        if (btnTextEl) {
+          btnTextEl.textContent = label ? `Download Subtitles (${label})` : "Download Subtitles";
+        }
+      } else {
+        let defaultIndex = 0;
+        currentTextTracks.forEach((track, idx) => {
+          const option = document.createElement("option");
+          option.value = String(idx);
+          const kindSuffix = track.kind === "captions" ? " (CC)" : "";
+          const langSuffix =
+            track.lang && track.label && !track.label.toLowerCase().includes(track.lang.toLowerCase())
+              ? ` [${track.lang}]`
+              : "";
+          option.textContent = `${track.label || track.lang || `Track ${idx + 1}`}${langSuffix}${kindSuffix}`;
+          subtitleSelect?.appendChild(option);
+          if (track.isDefault) defaultIndex = idx;
+        });
+        if (subtitleSelect) subtitleSelect.value = String(defaultIndex);
+        subtitleSelectRow?.classList.remove("hidden");
+        subtitleSection.classList.remove("hidden");
+        if (btnTextEl) btnTextEl.textContent = "Download Subtitles";
+      }
+    }
+
+    if (extraDownloadsSection) {
+      extraDownloadsSection.classList.toggle("hidden", !showAudio && currentTextTracks.length === 0);
+    }
+  }
+
+  function getSelectedSubtitleTrack() {
+    if (!currentTextTracks.length) return null;
+    const idx = parseQualityOptionIndex(subtitleSelect?.value);
+    if (idx !== null && currentTextTracks[idx]) {
+      return currentTextTracks[idx];
+    }
+    return currentTextTracks[0] || null;
+  }
+
   // Removed manual URL processing function - now handles auto-detection only
 
-  async function handleDownload() {
-    console.log("⬇️ handleDownload called");
-
+  async function startDownloadRequest({
+    downloadType = "video",
+    selectedQualityIndex = null,
+    selectedSubtitleTrack = null,
+    statusLabel = "Initiating download...",
+  } = {}) {
     if (!hasDownloadAccess) {
       showStatus(
         "No access available. If you've used your free trial, please purchase access and try again.",
@@ -585,56 +687,27 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     const password = passwordInput ? passwordInput.value : null;
-    // Prefer the actual Vimeo embed URL when available
     const url =
       currentVideoInfo?.embedUrl ||
       currentVideoInfo?.iframeSrc ||
       currentVideoInfo?.url ||
       currentVideoInfo?.pageUrl;
-    const rawSelectedQualityIndex = qualitySelect.value;
-    const parsedSelectedQualityIndex = Number.parseInt(rawSelectedQualityIndex, 10);
-    const selectedQualityIndex =
-      rawSelectedQualityIndex !== "" &&
-      Number.isInteger(parsedSelectedQualityIndex) &&
-      parsedSelectedQualityIndex >= 0
-        ? parsedSelectedQualityIndex
-        : null;
-    const selectedQualityOption = getSelectedQualityOption();
 
     let normalizedUrl = url;
     try { if (normalizedUrl && normalizedUrl.startsWith('//')) normalizedUrl = 'https:' + normalizedUrl; } catch {}
-    console.log("📤 Starting download with:", {
-      url: normalizedUrl,
-      password: password ? "***" : null,
-      selectedQualityIndex,
-      selectedQuality:
-        selectedQualityOption && selectedQualityOption.width && selectedQualityOption.height
-          ? `${selectedQualityOption.width}x${selectedQualityOption.height}`
-          : null,
-    });
 
-    const selectedQualityLabel =
-      selectedQualityOption && selectedQualityOption.width && selectedQualityOption.height
-        ? `${selectedQualityOption.width}x${selectedQualityOption.height}`
-        : null;
-    showStatus(
-      selectedQualityLabel
-        ? `Initiating download (${selectedQualityLabel})...`
-        : "Initiating download...",
-      "loading"
-    );
+    showStatus(statusLabel, "loading");
     downloadInProgress = true;
-    downloadBtn.disabled = true;
+    updateDownloadActionAvailability();
     cancelBtn.disabled = false;
 
     try {
-      console.log("📤 Sending downloadVideo message to background");
+      console.log(`📤 Sending downloadVideo (${downloadType}) message to background`);
       let sourceTab = null;
       try {
         const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
         sourceTab = tabs && tabs[0] ? tabs[0] : null;
       } catch (_) {}
-      // Build an embed hint to stabilize background selection and config resolution
       const embedHint = {
         iframeSrc: currentVideoInfo.embedUrl || currentVideoInfo.iframeSrc || null,
         videoId: currentVideoInfo.id || currentVideoInfo.videoId || null,
@@ -644,12 +717,14 @@ document.addEventListener("DOMContentLoaded", () => {
       };
       const response = await chrome.runtime.sendMessage({
         action: "downloadVideo",
+        downloadType,
         url: normalizedUrl,
         password: password,
         videoInfo: currentVideoInfo,
         embedInfo: embedHint,
         targetTabId: sourceTab?.id || null,
         selectedQualityIndex: selectedQualityIndex,
+        selectedSubtitleTrack: selectedSubtitleTrack,
       });
 
       console.log("📥 Received download response from background:", response);
@@ -673,16 +748,59 @@ document.addEventListener("DOMContentLoaded", () => {
         );
       }
     } catch (error) {
-      console.error("❌ Error in handleDownload:", error);
+      console.error("❌ Error in startDownloadRequest:", error);
       downloadInProgress = false;
       updateDownloadActionAvailability();
       showStatus(`Download Error: ${error.message}`, "error");
-    } finally {
-      // Don't automatically re-enable the button - let the progress tracking handle it
-      console.log(
-        "🔄 Download request completed, waiting for progress updates"
-      );
     }
+  }
+
+  async function handleDownload() {
+    console.log("⬇️ handleDownload called");
+    const rawSelectedQualityIndex = qualitySelect.value;
+    const parsedSelectedQualityIndex = Number.parseInt(rawSelectedQualityIndex, 10);
+    const selectedQualityIndex =
+      rawSelectedQualityIndex !== "" &&
+      Number.isInteger(parsedSelectedQualityIndex) &&
+      parsedSelectedQualityIndex >= 0
+        ? parsedSelectedQualityIndex
+        : null;
+    const selectedQualityOption = getSelectedQualityOption();
+    const selectedQualityLabel =
+      selectedQualityOption && selectedQualityOption.width && selectedQualityOption.height
+        ? `${selectedQualityOption.width}x${selectedQualityOption.height}`
+        : null;
+    await startDownloadRequest({
+      downloadType: "video",
+      selectedQualityIndex,
+      statusLabel: selectedQualityLabel
+        ? `Initiating download (${selectedQualityLabel})...`
+        : "Initiating download...",
+    });
+  }
+
+  async function handleDownloadAudio() {
+    console.log("🎵 handleDownloadAudio called");
+    await startDownloadRequest({
+      downloadType: "audio",
+      selectedQualityIndex: null,
+      statusLabel: "Initiating audio download...",
+    });
+  }
+
+  async function handleDownloadSubtitles() {
+    console.log("💬 handleDownloadSubtitles called");
+    const selectedTrack = getSelectedSubtitleTrack();
+    if (!selectedTrack) {
+      showStatus("No subtitles available for this video.", "error");
+      return;
+    }
+    const label = selectedTrack.label || selectedTrack.lang || "subtitles";
+    await startDownloadRequest({
+      downloadType: "subtitles",
+      selectedSubtitleTrack: selectedTrack,
+      statusLabel: `Initiating subtitles download (${label})...`,
+    });
   }
 
   async function handleCancelDownload() {
@@ -727,6 +845,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Event Listeners
   downloadBtn.addEventListener("click", handleDownload);
+  if (downloadAudioBtn) {
+    downloadAudioBtn.addEventListener("click", handleDownloadAudio);
+  }
+  if (downloadSubtitlesBtn) {
+    downloadSubtitlesBtn.addEventListener("click", handleDownloadSubtitles);
+  }
   qualitySelect.addEventListener("change", () => {
     updateDisplayedQuality();
   });
@@ -986,11 +1110,15 @@ document.addEventListener("DOMContentLoaded", () => {
     embedDetected.classList.add("hidden");
     videoInfoDiv.classList.add("hidden");
     qualitySection.classList.add("hidden");
+    extraDownloadsSection?.classList.add("hidden");
+    downloadAudioBtn?.classList.add("hidden");
+    subtitleSection?.classList.add("hidden");
     // Disable download until a video is explicitly selected
     downloadBtn.disabled = true;
     try { downloadBtn.classList.add("hidden"); } catch {}
     // Reset any prior selection/details
     currentVideoInfo = null;
+    currentTextTracks = [];
     selectedVideoIndex = null;
 
     // Show video selection section

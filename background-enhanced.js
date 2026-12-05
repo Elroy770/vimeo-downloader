@@ -668,23 +668,144 @@ const collectPlaylistTrackArrays = (obj) => {
   return out;
 };
 
+const isLikelyAudioTrack = (track) => {
+  if (!track || typeof track !== "object") return false;
+  const mime = String(track.mime_type || "").toLowerCase();
+  const codecs = String(track.codecs || "").toLowerCase();
+  if (mime.startsWith("audio/")) return true;
+  if (mime.startsWith("video/")) return false;
+  if (/^(avc|hev|hvc|vp0?9|av01)/i.test(codecs)) return false;
+  if (parseTrackMetric(track.width) > 0 || parseTrackMetric(track.height) > 0) return false;
+  return true;
+};
+
 const extractTracksFromPlaylistPayload = (data) => {
   let videoTracks = normalizePlaylistTrackArray(data && data.video);
+  const hasExplicitAudioKey = Boolean(
+    data && typeof data === "object" && Object.prototype.hasOwnProperty.call(data, "audio")
+  );
   let audioTracks = normalizePlaylistTrackArray(data && data.audio);
 
   if (!videoTracks.length) {
     const candidates = collectPlaylistTrackArrays(data);
-    if (candidates.length) videoTracks = candidates[0];
+    const videoCandidate = candidates.find((c) => !c.every(isLikelyAudioTrack)) || candidates[0];
+    if (videoCandidate) videoTracks = videoCandidate;
   }
-  if (!audioTracks.length) {
+  if (!audioTracks.length && !hasExplicitAudioKey) {
     const candidates = collectPlaylistTrackArrays(data);
-    if (candidates.length) audioTracks = candidates[candidates.length - 1];
+    const audioCandidate = [...candidates]
+      .reverse()
+      .find((c) => c !== videoTracks && c.some(isLikelyAudioTrack));
+    if (audioCandidate) audioTracks = audioCandidate;
   }
 
   return {
     videoTracks: Array.isArray(videoTracks) ? videoTracks : [],
     audioTracks: Array.isArray(audioTracks) ? audioTracks : [],
   };
+};
+
+const normalizeTextTracks = (rawTracks = [], baseUrl = "https://player.vimeo.com/") => {
+  if (!Array.isArray(rawTracks)) return [];
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < rawTracks.length; i++) {
+    const track = rawTracks[i];
+    if (!track || !track.url) continue;
+    let resolvedUrl = String(track.url || "").trim();
+    if (!resolvedUrl) continue;
+    try {
+      if (resolvedUrl.startsWith("//")) {
+        resolvedUrl = `https:${resolvedUrl}`;
+      } else if (resolvedUrl.startsWith("/texttrack/")) {
+        resolvedUrl = new URL(resolvedUrl, "https://player.vimeo.com/").toString();
+      } else {
+        resolvedUrl = new URL(resolvedUrl, baseUrl || "https://player.vimeo.com/").toString();
+      }
+    } catch (_) {}
+    if (seen.has(resolvedUrl)) continue;
+    seen.add(resolvedUrl);
+    out.push({
+      id: track.id != null ? String(track.id) : String(i),
+      lang: String(track.lang || "").trim(),
+      label: String(track.label || track.lang || `Track ${i + 1}`).trim(),
+      kind: String(track.kind || "subtitles").trim(),
+      url: resolvedUrl,
+      isDefault: Boolean(track.default ?? track.isDefault),
+    });
+  }
+  return out;
+};
+
+const mergeTextTracks = (existing = [], incoming = []) => {
+  const seen = new Set();
+  const merged = [];
+  for (const list of [existing, incoming]) {
+    if (!Array.isArray(list)) continue;
+    for (const track of list) {
+      if (!track || !track.url || seen.has(track.url)) continue;
+      seen.add(track.url);
+      merged.push(track);
+    }
+  }
+  return merged;
+};
+
+const parseM3u8AttributeList = (attributeLine = "") => {
+  const attributes = {};
+  const raw = String(attributeLine || "");
+  const chunks = raw.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/);
+  for (const chunk of chunks) {
+    const idx = chunk.indexOf("=");
+    if (idx <= 0) continue;
+    const key = chunk.slice(0, idx).trim();
+    let value = chunk.slice(idx + 1).trim();
+    if (value.startsWith('"') && value.endsWith('"')) {
+      value = value.slice(1, -1);
+    }
+    if (key) attributes[key] = value;
+  }
+  return attributes;
+};
+
+const extractSubtitlesFromHlsManifest = (hlsUrl, manifestContent = "") => {
+  const tracks = [];
+  const lines = String(manifestContent || "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    if (!line.startsWith("#EXT-X-MEDIA:") || !line.includes("TYPE=SUBTITLES")) continue;
+    const attrs = parseM3u8AttributeList(line.replace(/^#EXT-X-MEDIA:/, ""));
+    if (!attrs.URI) continue;
+    let resolvedUrl = attrs.URI;
+    try {
+      resolvedUrl = new URL(attrs.URI, hlsUrl).toString();
+    } catch (_) {}
+    tracks.push({
+      id: attrs["GROUP-ID"] ? `${attrs["GROUP-ID"]}_${attrs.LANGUAGE || tracks.length}` : String(tracks.length),
+      lang: String(attrs.LANGUAGE || "").trim(),
+      label: String(attrs.NAME || attrs.LANGUAGE || `Subtitles ${tracks.length + 1}`).trim(),
+      kind: "subtitles",
+      url: resolvedUrl,
+      isDefault: String(attrs.DEFAULT || "").toUpperCase() === "YES",
+    });
+  }
+  return tracks;
+};
+
+const createNoAudioTrackError = (detail = "This video does not contain an audio track.") => {
+  const err = new Error(detail);
+  err.code = "VIMEO_NO_AUDIO_TRACK";
+  err.trialErrorCode = "no_audio_track";
+  return err;
+};
+
+const isNoAudioTrackError = (error) => {
+  if (!error) return false;
+  if (error.code === "VIMEO_NO_AUDIO_TRACK") return true;
+  const msg = String(error?.message || error || "");
+  return msg.includes("NO_AUDIO_TRACK") || /does not (?:contain|have) an audio track/i.test(msg);
 };
 
 const findTrackByResolutionHint = (tracks = [], hint = null) => {
@@ -824,50 +945,89 @@ const derivePlaylistJsonUrlFromVideoInfo = (videoInfo = {}) => {
 
 async function enrichVideoInfoWithAdaptiveQualities(videoInfo, hints = {}) {
   if (!videoInfo || typeof videoInfo !== "object") return videoInfo;
-  if (Array.isArray(videoInfo.playlistQualities) && videoInfo.playlistQualities.length > 0) {
-    if (!videoInfo.playlistJsonUrl) {
-      const existing = derivePlaylistJsonUrlFromVideoInfo(videoInfo);
-      if (existing) videoInfo.playlistJsonUrl = existing;
+
+  const trackBaseUrl =
+    videoInfo.config_url ||
+    hints?.frameUrl ||
+    videoInfo.embedUrl ||
+    "https://player.vimeo.com/";
+
+  if (Array.isArray(videoInfo.config?.request?.text_tracks)) {
+    const cfgTracks = normalizeTextTracks(videoInfo.config.request.text_tracks, trackBaseUrl);
+    if (cfgTracks.length) {
+      videoInfo.textTracks = mergeTextTracks(videoInfo.textTracks, cfgTracks);
     }
-    return videoInfo;
   }
 
   const playlistJsonUrl = derivePlaylistJsonUrlFromVideoInfo(videoInfo);
-  if (!playlistJsonUrl) return videoInfo;
-  if (!videoInfo.playlistJsonUrl) videoInfo.playlistJsonUrl = playlistJsonUrl;
-
-  try {
-    const playlistQualities = await extractPlaylistQualities(playlistJsonUrl, hints);
-    if (Array.isArray(playlistQualities) && playlistQualities.length > 0) {
-      videoInfo.playlistQualities = playlistQualities;
-      if (!videoInfo.width && playlistQualities[0]?.width) {
-        videoInfo.width = playlistQualities[0].width;
-      }
-      if (!videoInfo.height && playlistQualities[0]?.height) {
-        videoInfo.height = playlistQualities[0].height;
-      }
-      console.log(
-        ` Added ${playlistQualities.length} adaptive quality options from playlist JSON`
-      );
-    }
-  } catch (error) {
-    console.warn(
-      " Failed to enrich adaptive playlist qualities:",
-      error?.message || error
-    );
+  if (playlistJsonUrl && !videoInfo.playlistJsonUrl) {
+    videoInfo.playlistJsonUrl = playlistJsonUrl;
   }
 
-  // Fallback: derive quality options directly from HLS master variants.
-  if (
-    (!Array.isArray(videoInfo.playlistQualities) || videoInfo.playlistQualities.length === 0) &&
-    videoInfo.hlsUrl
-  ) {
+  const needsPlaylistQualities =
+    !Array.isArray(videoInfo.playlistQualities) || videoInfo.playlistQualities.length === 0;
+  const needsAudioCheck = typeof videoInfo.hasAudio !== "boolean";
+
+  if (playlistJsonUrl && (needsPlaylistQualities || needsAudioCheck)) {
+    try {
+      const playlistMeta = await extractPlaylistMetadata(playlistJsonUrl, hints);
+      if (playlistMeta) {
+        if (needsPlaylistQualities && Array.isArray(playlistMeta.qualities) && playlistMeta.qualities.length > 0) {
+          videoInfo.playlistQualities = playlistMeta.qualities;
+          if (!videoInfo.width && playlistMeta.qualities[0]?.width) {
+            videoInfo.width = playlistMeta.qualities[0].width;
+          }
+          if (!videoInfo.height && playlistMeta.qualities[0]?.height) {
+            videoInfo.height = playlistMeta.qualities[0].height;
+          }
+          console.log(
+            ` Added ${playlistMeta.qualities.length} adaptive quality options from playlist JSON`
+          );
+        }
+        if (typeof playlistMeta.hasAudio === "boolean") {
+          videoInfo.hasAudio = playlistMeta.hasAudio;
+        }
+        if (Array.isArray(playlistMeta.textTracks) && playlistMeta.textTracks.length > 0) {
+          videoInfo.textTracks = mergeTextTracks(videoInfo.textTracks, playlistMeta.textTracks);
+        }
+      }
+    } catch (error) {
+      console.warn(
+        " Failed to enrich adaptive playlist qualities:",
+        error?.message || error
+      );
+    }
+  }
+
+  // Fallback: inspect HLS master manifest for qualities, audio presence, and subtitle tracks.
+  const stillNeedsQualities =
+    !Array.isArray(videoInfo.playlistQualities) || videoInfo.playlistQualities.length === 0;
+  const stillNeedsHlsMetadata =
+    videoInfo.hlsUrl &&
+    (stillNeedsQualities || typeof videoInfo.hasAudio !== "boolean" || !Array.isArray(videoInfo.textTracks) || videoInfo.textTracks.length === 0);
+
+  if (stillNeedsHlsMetadata && videoInfo.hlsUrl) {
     try {
       const response = await fetch(String(videoInfo.hlsUrl), { credentials: "omit" });
       if (response && response.ok) {
         const manifestContent = await response.text();
         const manifest = parseM3U8(manifestContent);
-        if (manifest?.isMasterPlaylist && Array.isArray(manifest.variants) && manifest.variants.length > 0) {
+        const hlsSubtitles = extractSubtitlesFromHlsManifest(String(videoInfo.hlsUrl), manifestContent);
+        if (hlsSubtitles.length > 0) {
+          videoInfo.textTracks = mergeTextTracks(videoInfo.textTracks, hlsSubtitles);
+        }
+        if (typeof videoInfo.hasAudio !== "boolean" && manifest?.isMasterPlaylist) {
+          const hasSeparateAudio = manifestContent.includes("TYPE=AUDIO");
+          const hasAudioCodec = (manifest.variants || []).some(
+            (v) => v?.codecs && /(mp4a|opus|ac-3|ec-3|mp3)/i.test(String(v.codecs))
+          );
+          if (hasSeparateAudio || hasAudioCodec) {
+            videoInfo.hasAudio = true;
+          } else if (Array.isArray(manifest.variants) && manifest.variants.some((v) => v?.codecs)) {
+            videoInfo.hasAudio = false;
+          }
+        }
+        if (stillNeedsQualities && manifest?.isMasterPlaylist && Array.isArray(manifest.variants) && manifest.variants.length > 0) {
           const sortedVariants = sortManifestVariantsByQuality(manifest.variants);
           const variantEntries = sortedVariants.map((variant, index) => {
             const width = parseTrackMetric(variant?.width);
@@ -1456,6 +1616,8 @@ async function startQueuedDownload(entry) {
     const senderFrameId = payload.senderFrameId != null ? payload.senderFrameId : null;
     const sourceTag = typeof payload.source === 'string' ? payload.source : null;
     const targetTabId = payload.targetTabId || embedInfo?.tabId || null;
+    const downloadType = typeof payload.downloadType === 'string' ? payload.downloadType : 'video';
+    const selectedSubtitleTrack = payload.selectedSubtitleTrack || null;
     try {
       // Prefer the highest-value URL for extraction:
       // - If the page is a review/ondemand/event URL, use that (unlocks review data/API path)
@@ -1483,6 +1645,8 @@ async function startQueuedDownload(entry) {
         targetTabId,
         preferredFrameId: senderFrameId || (embedInfo && embedInfo.preferredFrameId) || null,
         strictFrameMatch: sourceTag === 'overlay',
+        downloadType,
+        selectedSubtitleTrack,
       });
       return { success: true, id: entry.id, title: videoInfo?.title || payload?.videoInfo?.title || 'Vimeo download' };
     } catch (error) {
@@ -2271,8 +2435,8 @@ async function fetchJSONFromAnyVimeoFrame(targetUrl, opts = {}) {
   return null;
 }
 
-async function extractPlaylistQualities(playlistUrl, hints = {}) {
-  if (!playlistUrl) return [];
+async function extractPlaylistMetadata(playlistUrl, hints = {}) {
+  if (!playlistUrl) return null;
 
   let data = null;
   const preferBackgroundFetch = /vimeocdn\.com|playlist\.json|\/v2\/playlist\//i.test(String(playlistUrl || ""));
@@ -2317,12 +2481,24 @@ async function extractPlaylistQualities(playlistUrl, hints = {}) {
     if (typeof data === "string") data = JSON.parse(data);
   } catch (_) {}
 
-  if (!data || typeof data !== "object") return [];
+  if (!data || typeof data !== "object") return null;
 
-  const { videoTracks } = extractTracksFromPlaylistPayload(data);
-  if (!videoTracks.length) return [];
+  const { videoTracks, audioTracks } = extractTracksFromPlaylistPayload(data);
+  const qualities = videoTracks.length ? buildPlaylistQualityEntries(videoTracks) : [];
+  const textTracks = Array.isArray(data.text_tracks)
+    ? normalizeTextTracks(data.text_tracks, playlistUrl)
+    : [];
 
-  return buildPlaylistQualityEntries(videoTracks);
+  return {
+    qualities,
+    hasAudio: audioTracks.length > 0,
+    textTracks,
+  };
+}
+
+async function extractPlaylistQualities(playlistUrl, hints = {}) {
+  const meta = await extractPlaylistMetadata(playlistUrl, hints);
+  return meta?.qualities || [];
 }
 
 // Download by scanning performance entries in the player frame (playlist.json / m3u8)
@@ -2439,6 +2615,7 @@ async function downloadFromPerformanceScan(videoInfo, selectedQualityIndex = nul
 
       if (found.type === 'playlist.json' || found.type === 'playlist') {
         const preferPlaylistJsonParser = (
+          options?.downloadType === 'audio' ||
           videoInfo?.method === "html_meta_player_extraction" ||
           (Array.isArray(videoInfo?.playlistQualities) && videoInfo.playlistQualities.length > 0)
         );
@@ -2483,6 +2660,11 @@ async function downloadFromPerformanceScan(videoInfo, selectedQualityIndex = nul
       }
 
       if (found.type === 'm3u8') {
+        if (options?.downloadType === 'audio') {
+          const audioFileName = sanitizeFileName(videoInfo.title || 'Audio') + '.m4a';
+          await downloadHLSVideoAudioOnly(found.url, audioFileName, {}, options);
+          return;
+        }
         const fileName = sanitizeFileName(videoInfo.title || 'Video') + '.mp4';
         try {
           const tsUrl = forceTsParam(found.url);
@@ -2504,6 +2686,11 @@ async function downloadFromPerformanceScan(videoInfo, selectedQualityIndex = nul
       }
 
       if (found.type === 'mp4') {
+        if (options?.downloadType === 'audio') {
+          const audioFileName = sanitizeFileName(videoInfo.title || 'Audio') + '.m4a';
+          await downloadProgressiveAudioOnly(found.url, audioFileName, options);
+          return;
+        }
         const fileName = sanitizeFileName(videoInfo.title || 'Video') + '.mp4';
         await downloadFile(found.url, fileName, options);
         return;
@@ -2744,7 +2931,34 @@ async function downloadFromPlaylistJson(playlistInfo, videoInfo, selectedQuality
     }
   }
 
-  const fileName = sanitizeFileName(videoInfo.title || 'Video') + '.mp4';
+    const isAudioOnly = options?.downloadType === "audio";
+    const fileName = sanitizeFileName(videoInfo.title || (isAudioOnly ? "Audio" : "Video")) + (isAudioOnly ? ".m4a" : ".mp4");
+
+    if (isAudioOnly) {
+      if (!Array.isArray(audioTracks) || audioTracks.length === 0) {
+        throw createNoAudioTrackError("This video does not have an audio track.");
+      }
+      const audioTrack = sortTracksByQuality(audioTracks)[0] || null;
+      if (!audioTrack) {
+        throw createNoAudioTrackError("This video does not have an audio track.");
+      }
+      const audioOnlySegments = buildSegments(audioTrack, "audio");
+      if (!audioOnlySegments.length) {
+        throw createNoAudioTrackError("Audio track contains no playable segments.");
+      }
+      const audioDuration =
+        Number(audioTrack.duration || audioTrack.max_segment_duration || totalDuration || 0) || null;
+      console.log(` Playlist JSON audio-only download: ${audioOnlySegments.length} audio segments`);
+      await downloadHLSSegments(audioOnlySegments, fileName, audioDuration, {
+        ...(options || {}),
+        audioOnly: true,
+        streamFormat: "fmp4",
+        sourceUrl: url,
+        manifestContent: (() => { try { return JSON.stringify(data); } catch (_) { return null; } })(),
+      });
+      console.log(" Playlist JSON audio-only download complete");
+      return;
+    }
 
   if (audioSegments.length > 0) {
     const allSegments = [...videoSegments, ...audioSegments];
@@ -4021,6 +4235,33 @@ async function downloadFile(url, fileName, options = {}) {
       );
     }
 
+    await saveBlobViaChromeDownloads(blob, fileName, options);
+    return;
+  } catch (error) {
+    console.error(" Download failed:", error);
+    if (isUserCancelledError(error)) {
+      try { sendDownloadCancelled('Download cancelled by user'); } catch (_) {}
+    } else {
+      sendDownloadError(`Download failed: ${error.message}`);
+    }
+    throw error;
+  }
+  finally {
+    try {
+      const elapsed = timingUtils.formatMs(timingUtils.now() - fileTimingStartedAt);
+      console.info(` ${fileTimingLabel} finished in ${elapsed}`);
+    } catch (_) {}
+    __dmCurrentId = null; __dmCurrentName = null;
+  }
+}
+
+async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
+    const forcedDownloadId = options?.downloadId != null ? String(options.downloadId) : null;
+    const abortSignal = options?.abortSignal || null;
+    const blobSize = blob?.size || 0;
+    const fallbackDmKey = forcedDownloadId || `blob_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const fallbackUtils = createBoundUtils({ ...options, queueDownloadId: fallbackDmKey }, { filename: fileName, downloadId: fallbackDmKey });
+
     fallbackUtils.sendProgressUpdate(75, "Converting file for download...", "", {
       downloadId: fallbackDmKey,
       downloaded: Math.floor((blobSize * 3) / 4),
@@ -4096,7 +4337,6 @@ async function downloadFile(url, fileName, options = {}) {
     } catch (_) {}
 
     const dataInterval = setInterval(() => {
-      // Check per-id or global cancellation
       if (__dmCancelledIds.has(dataKey) || abortSignal?.aborted) {
         clearInterval(dataInterval);
         console.log(` Data download cancelled: ${fileName}`);
@@ -4236,23 +4476,6 @@ async function downloadFile(url, fileName, options = {}) {
     } finally {
       clearInterval(dataInterval);
     }
-    return;
-  } catch (error) {
-    console.error(" Download failed:", error);
-    if (isUserCancelledError(error)) {
-      try { sendDownloadCancelled('Download cancelled by user'); } catch (_) {}
-    } else {
-      sendDownloadError(`Download failed: ${error.message}`);
-    }
-    throw error;
-  }
-  finally {
-    try {
-      const elapsed = timingUtils.formatMs(timingUtils.now() - fileTimingStartedAt);
-      console.info(` ${fileTimingLabel} finished in ${elapsed}`);
-    } catch (_) {}
-    __dmCurrentId = null; __dmCurrentName = null;
-  }
 }
 
 // Download HLS segments with separate audio/video handling
@@ -4813,10 +5036,13 @@ async function downloadHLSSegments(segments, fileName, totalDuration = null, opt
       " HLS video detected - downloading segments directly to offscreen document for FastStream processing"
     );
 
+    const isAudioOnly = Boolean(options?.audioOnly);
+    const segmentKindLabel = isAudioOnly ? "audio" : "video";
+
     // Send progress update IMMEDIATELY to show user feedback
     sendProgressUpdate(
       0,
-      `Starting to download ${segments.length} video segments...`,
+      `Starting to download ${segments.length} ${segmentKindLabel} segments...`,
       "",
       {
         downloadId: hlsDownloadId,
@@ -4834,7 +5060,7 @@ async function downloadHLSSegments(segments, fileName, totalDuration = null, opt
       downloaded: 0,
       total: segments.length,
       progress: 0,
-      status: `Starting to download ${segments.length} video segments...`,
+      status: `Starting to download ${segments.length} ${segmentKindLabel} segments...`,
       awaitingUserInteraction: false,
       unit: 'segments',
     });
@@ -4953,6 +5179,31 @@ async function downloadHLSSegments(segments, fileName, totalDuration = null, opt
         for (let j = 0; j < slice.length; j++) {
           const segment = slice[j];
           const segmentNumber = startIndex + i + j;
+          if (typeof segment?.uri === "string" && segment.uri.startsWith("data:")) {
+            segmentPromises.push((async () => {
+              const [, meta, b64] = segment.uri.match(/^data:([^,]*),(.+)$/) || [];
+              const isBase64 = /;base64/i.test(meta || "");
+              let buf;
+              if (isBase64) {
+                const binary = atob(b64);
+                const len = binary.length;
+                const arr = new Uint8Array(len);
+                for (let k = 0; k < len; k++) arr[k] = binary.charCodeAt(k);
+                buf = arr.buffer;
+              } else {
+                buf = new TextEncoder().encode(decodeURIComponent(b64 || "")).buffer;
+              }
+              return {
+                key: `${segmentsKey}_${segmentNumber}`,
+                data: buf,
+                type: segment?.type || "video",
+                mimeType: segment?.mimeType || "video/mp4",
+                index: segmentNumber,
+                isInit: !!segment?.isInitializationSegment,
+              };
+            })());
+            continue;
+          }
           const r = Array.isArray(frameResults) ? frameResults[j] : null;
           if (r && r.ok && r.data) {
             segmentPromises.push(Promise.resolve({
@@ -5118,7 +5369,7 @@ async function downloadHLSSegments(segments, fileName, totalDuration = null, opt
       downloaded: segments.length,
       total: segments.length,
       progress: 88,
-      status: 'Preparing merged video...',
+      status: isAudioOnly ? 'Preparing audio file...' : 'Preparing merged video...',
       awaitingUserInteraction: false,
       unit: 'segments',
     });
@@ -5187,6 +5438,8 @@ async function downloadHLSSegments(segments, fileName, totalDuration = null, opt
         if (options && options.streamFormat) mergeMsg.streamFormat = options.streamFormat;
         if (options && options.sourceUrl) mergeMsg.sourceUrl = options.sourceUrl;
         if (options && options.manifestContent) mergeMsg.manifestContent = options.manifestContent;
+        if (options && options.audioOnly) mergeMsg.audioOnly = true;
+        if (options && options.isSingleMediaFile) mergeMsg.isSingleMediaFile = true;
         chrome.runtime
           .sendMessage(mergeMsg)
           .catch(() => {
@@ -5644,6 +5897,11 @@ async function extractVideoInfoFromPageHTML(url) {
               }
             }
 
+            if (Array.isArray(playerConfigData.request?.text_tracks)) {
+              const tracks = normalizeTextTracks(playerConfigData.request.text_tracks, "https://player.vimeo.com/");
+              if (tracks.length) videoInfo.textTracks = tracks;
+            }
+
             console.log(" Successfully extracted from HTML playerConfig:", {
               id: videoInfo.id,
               title: videoInfo.title,
@@ -5890,6 +6148,10 @@ async function extractVideoInfoFromPageHTML(url) {
                     info.hlsConfig = { defaultCdn: def, separateAV: files.hls.separate_av, cdns };
                   }
                 }
+                if (Array.isArray(inlinePC.request?.text_tracks)) {
+                  const tracks = normalizeTextTracks(inlinePC.request.text_tracks, videoObject.embedUrl || "https://player.vimeo.com/");
+                  if (tracks.length) info.textTracks = tracks;
+                }
                 return info;
               }
             } catch {}
@@ -6047,6 +6309,11 @@ async function extractVideoInfoFromPageHTML(url) {
                     }
                   }
 
+                  if (Array.isArray(embedPlayerConfig.request?.text_tracks)) {
+                    const tracks = normalizeTextTracks(embedPlayerConfig.request.text_tracks, videoObject.embedUrl || "https://player.vimeo.com/");
+                    if (tracks.length) videoInfo.textTracks = tracks;
+                  }
+
                   console.log(
                     " Successfully combined JSON-LD + embed data:",
                     {
@@ -6112,6 +6379,10 @@ async function extractVideoInfoFromPageHTML(url) {
                       info.hlsUrl = cdns[def]?.url || cdns[def]?.avc_url || Object.values(cdns)[0]?.url || Object.values(cdns)[0]?.avc_url;
                       info.hlsConfig = { defaultCdn: def, separateAV: files.hls.separate_av, cdns };
                     }
+                  }
+                  if (Array.isArray(cfg.request?.text_tracks)) {
+                    const tracks = normalizeTextTracks(cfg.request.text_tracks, videoObject.embedUrl || "https://player.vimeo.com/");
+                    if (tracks.length) info.textTracks = tracks;
                   }
                   return info;
                 }
@@ -6866,6 +7137,10 @@ async function extractVideoInfoFromAPI(videoId, unlistedHash = null) {
       hlsUrl: hlsUrl,
       dashUrl: dashUrl,
       playlistJsonUrl: dashUrl || null,
+      textTracks: normalizeTextTracks(
+        config.request?.text_tracks,
+        configUrl || hints?.frameUrl || "https://player.vimeo.com/"
+      ),
       config: config,
       method: "config",
     };
@@ -7050,6 +7325,7 @@ async function downloadVimeoVideo(
 
   const queueDownloadId = options?.queueDownloadId != null ? String(options.queueDownloadId) : null;
   const abortSignal = options?.abortSignal || null;
+  const downloadType = typeof options?.downloadType === 'string' ? options.downloadType : 'video';
   const approachOptions = {
     downloadId: queueDownloadId,
     abortSignal,
@@ -7059,6 +7335,8 @@ async function downloadVimeoVideo(
     targetTabId: options?.targetTabId || options?.tabId || options?.embedInfo?.tabId || null,
     preferredFrameId: options?.preferredFrameId != null ? options.preferredFrameId : null,
     strictFrameMatch: !!options?.strictFrameMatch,
+    downloadType,
+    selectedSubtitleTrack: options?.selectedSubtitleTrack || null,
   };
   const originalSelectedQualityIndex = selectedQualityIndex;
   selectedQualityIndex = normalizeQualityIndex(selectedQualityIndex);
@@ -7221,6 +7499,12 @@ async function downloadVimeoVideo(
             if ((!Array.isArray(videoInfo.download) || videoInfo.download.length === 0) && Array.isArray(embedVideoInfo.download)) {
               merged.download = embedVideoInfo.download;
             }
+            if (Array.isArray(embedVideoInfo.textTracks) && embedVideoInfo.textTracks.length > 0) {
+              merged.textTracks = mergeTextTracks(videoInfo.textTracks, embedVideoInfo.textTracks);
+            }
+            if (typeof videoInfo.hasAudio !== 'boolean' && typeof embedVideoInfo.hasAudio === 'boolean') {
+              merged.hasAudio = embedVideoInfo.hasAudio;
+            }
             if (!videoInfo.title || /^\s*untitled(\s*video)?\s*$/i.test(String(videoInfo.title))) {
               merged.title = choose(embedVideoInfo.title, videoInfo.title);
             }
@@ -7323,8 +7607,16 @@ async function downloadVimeoVideo(
     console.log(" Using video info for download:", videoInfo);
     // A DRM-only config cannot be saved by any approach: fail before trying them.
     assertVimeoConfigNotDrmOnly(videoInfo?.config, 'video-info');
+    if (downloadType === 'subtitles') {
+      markDownloadPhase("Downloading subtitles...", 10);
+      await downloadSubtitlesTrack(videoInfo, approachOptions.selectedSubtitleTrack, approachOptions);
+      return;
+    }
+    if (downloadType === 'audio' && videoInfo?.hasAudio === false) {
+      throw createNoAudioTrackError("This video does not have an audio track.");
+    }
     console.log(" Selected quality index:", selectedQualityIndex);
-    markDownloadPhase("Starting Vimeo download approach...", 5);
+    markDownloadPhase(downloadType === 'audio' ? "Starting Vimeo audio download..." : "Starting Vimeo download approach...", 5);
 
     // Try different download approaches  prefer direct sources first
     const downloadApproaches = [];
@@ -7513,6 +7805,10 @@ async function downloadVimeoVideo(
           console.warn(" DRM-protected video - stopping fallback attempts:", error.detail || error.message);
           throw error;
         }
+        if (downloadType === 'audio' && isNoAudioTrackError(error)) {
+          console.warn(" Video has no audio track - stopping fallback attempts:", error.message);
+          throw error;
+        }
         console.warn(" Download approach failed, trying next:", error);
       }
     }
@@ -7582,9 +7878,31 @@ async function downloadFromAPI(videoInfo, selectedQualityIndex = null, options =
     console.warn(" Unable to enrich with API data:", e?.message || e);
   }
 
+  // For audio-only requests, prefer adaptive/HLS streams first to avoid downloading video frames.
+  if (options?.downloadType === 'audio') {
+    const playlistJsonUrl = derivePlaylistJsonUrlFromVideoInfo(videoInfo);
+    if (playlistJsonUrl || videoInfo.hlsUrl || videoInfo.config?.request?.files?.hls) {
+      return await downloadFromContentScript(videoInfo, normalizedSelectedQualityIndex, options);
+    }
+  }
+
   // Prioritize files array with user-selected quality over download array
   if (videoInfo.files && videoInfo.files.length > 0) {
     let selectedFile = null;
+
+    if (options?.downloadType === 'audio') {
+      const filesWithUrls = videoInfo.files.filter((f) => f && (f.link || f.url));
+      const sortedSmallest = [...filesWithUrls].sort(
+        (a, b) => (parseTrackMetric(a?.height) || 99999) - (parseTrackMetric(b?.height) || 99999)
+      );
+      selectedFile = sortedSmallest[0] || null;
+      const selectedLink = selectedFile && (selectedFile.link || selectedFile.url);
+      if (selectedFile && selectedLink) {
+        const audioFileName = sanitizeFileName(videoInfo.title || "Audio") + ".m4a";
+        await downloadProgressiveAudioOnly(selectedLink, audioFileName, options);
+        return;
+      }
+    }
 
     // Use selected quality if provided and valid
     if (
@@ -7623,6 +7941,11 @@ async function downloadFromAPI(videoInfo, selectedQualityIndex = null, options =
   // Fallback to download array if files array didn't work
   if (videoInfo.download && videoInfo.download.length > 0) {
     const downloadUrl = videoInfo.download[0].link;
+    if (options?.downloadType === 'audio') {
+      const audioFileName = sanitizeFileName(videoInfo.title || "Audio") + ".m4a";
+      await downloadProgressiveAudioOnly(downloadUrl, audioFileName, options);
+      return;
+    }
     const fileName = sanitizeFileName(videoInfo.title) + ".mp4";
 
     console.log(` Fallback: Downloading from API URL: ${downloadUrl}`);
@@ -7667,11 +7990,12 @@ async function downloadFromContentScript(
     throw new Error("No video info provided for content script download");
   }
 
-  const fileName = sanitizeFileName(videoInfo.title) + ".mp4";
+  const isAudioOnly = options?.downloadType === "audio";
+  const fileName = sanitizeFileName(videoInfo.title || (isAudioOnly ? "Audio" : "Video")) + (isAudioOnly ? ".m4a" : ".mp4");
   console.log(` Using filename: ${fileName}`);
 
-  // Try progressive download first (direct MP4 URLs)
-  if (videoInfo.progressiveUrls && videoInfo.progressiveUrls.length > 0) {
+  // Try progressive download first (direct MP4 URLs) — skipped first when audio-only prefers adaptive audio
+  if (!isAudioOnly && videoInfo.progressiveUrls && videoInfo.progressiveUrls.length > 0) {
     console.log(
       ` Found ${videoInfo.progressiveUrls.length} progressive download URLs`
     );
@@ -7843,6 +8167,11 @@ async function downloadFromContentScript(
       embedUrl: videoInfo.embedUrl || options.embedUrl || null
     };
 
+    if (isAudioOnly) {
+      await downloadHLSVideoAudioOnly(hlsUrl, fileName, videoInfo.hlsConfig, hlsOptions);
+      return;
+    }
+
     // Check if the stream actually contains audio before using combined approach
     const hasAudio = await hlsStreamContainsAudio(hlsUrl, hlsOptions);
 
@@ -7874,6 +8203,17 @@ async function downloadFromContentScript(
         videoInfo.hlsConfig,
         hlsOptions
       );
+      return;
+    }
+  }
+
+  if (isAudioOnly && videoInfo.progressiveUrls && videoInfo.progressiveUrls.length > 0) {
+    const sortedSmallest = [...videoInfo.progressiveUrls]
+      .filter((u) => u && u.url)
+      .sort((a, b) => (parseInt(a.height, 10) || 99999) - (parseInt(b.height, 10) || 99999));
+    const chosen = sortedSmallest[0];
+    if (chosen && chosen.url) {
+      await downloadProgressiveAudioOnly(chosen.url, fileName, options);
       return;
     }
   }
@@ -7975,9 +8315,10 @@ async function downloadFromContentScript(
       }
     } catch (_) {}
     assertVimeoConfigNotDrmOnly(config, 'config');
-    // Look for progressive download URLs
+    const isAudioOnly = options?.downloadType === 'audio';
+    // Look for progressive download URLs (skipped first when audio-only prefers adaptive audio)
     const progressive = config.request?.files?.progressive;
-    if (progressive && progressive.length > 0) {
+    if (!isAudioOnly && progressive && progressive.length > 0) {
       let selectedQuality = null;
 
       // Try to match the selected quality with known file metadata.
@@ -8139,9 +8480,14 @@ async function downloadFromContentScript(
       }
 
       if (hlsUrl) {
-        const fileName = sanitizeFileName(videoInfo.title) + ".mp4";
+        const fileName = sanitizeFileName(videoInfo.title || (isAudioOnly ? 'Audio' : 'Video')) + (isAudioOnly ? ".m4a" : ".mp4");
         const hlsDownloadOptions = { ...options, selectedQualityIndex: normalizedSelectedQualityIndex };
         console.log(` Downloading from HLS: ${hlsUrl}`);
+
+        if (isAudioOnly) {
+          await downloadHLSVideoAudioOnly(hlsUrl, fileName, hls, hlsDownloadOptions);
+          return;
+        }
 
         // Check if the stream actually contains audio before using combined approach
         const hasAudio = await hlsStreamContainsAudio(hlsUrl, hlsDownloadOptions);
@@ -8170,11 +8516,28 @@ async function downloadFromContentScript(
         }
       }
     }
+
+    if (isAudioOnly && progressive && progressive.length > 0) {
+      const sortedSmallest = [...progressive]
+        .filter((f) => f && f.url)
+        .sort((a, b) => (parseInt(a.height, 10) || 99999) - (parseInt(b.height, 10) || 99999));
+      const chosen = sortedSmallest[0];
+      if (chosen && chosen.url) {
+        const audioFileName = sanitizeFileName(videoInfo.title || 'Audio') + '.m4a';
+        await downloadProgressiveAudioOnly(chosen.url, audioFileName, options);
+        return;
+      }
+    }
   }
 
   // Fallback: if config remains unavailable but we discovered an HLS URL via performance scan
   if (!config && videoInfo.hlsUrl) {
     const hlsUrl = String(videoInfo.hlsUrl);
+    if (options?.downloadType === 'audio') {
+      const audioFileName = sanitizeFileName(videoInfo.title || 'Audio') + '.m4a';
+      await downloadHLSVideoAudioOnly(hlsUrl, audioFileName, {}, options);
+      return;
+    }
     const fileName = sanitizeFileName(videoInfo.title || 'Video') + ".mp4";
     console.log(` Downloading from HLS (scan fallback): ${hlsUrl}`);
     const hasAudio = await hlsStreamContainsAudio(hlsUrl, options).catch(() => true);
@@ -8217,6 +8580,11 @@ async function downloadFromVideoElement(videoInfo, options = {}) {
   console.log(" Attempting download from video element");
 
   if (videoInfo.url && videoInfo.method === "video_element") {
+    if (options?.downloadType === "audio") {
+      const audioFileName = sanitizeFileName(videoInfo.title || "Audio") + ".m4a";
+      await downloadProgressiveAudioOnly(videoInfo.url, audioFileName, options);
+      return;
+    }
     const fileName = sanitizeFileName(videoInfo.title) + ".mp4";
     console.log(` Downloading from video element: ${videoInfo.url}`);
     await downloadFile(videoInfo.url, fileName, options);
@@ -8483,6 +8851,7 @@ async function extractVideoInfoFromThirdPartyEmbed(embedInfo) {
                 ...video,
                 // Provide full playerConfig to downstream downloadFromConfig
                 config: pc,
+                textTracks: normalizeTextTracks(pc.request?.text_tracks, embedInfo.iframeSrc || "https://player.vimeo.com/"),
                 // Prefer explicit player.config_url; fall back to request.config_refresh_url if present
                 config_url: (pc && pc.player && pc.player.config_url)
                   ? String(pc.player.config_url)
@@ -8731,6 +9100,7 @@ async function extractVideoInfoFromThirdPartyEmbed(embedInfo) {
                 width: video.width,
                 height: video.height,
                 config: config,
+                textTracks: normalizeTextTracks(config.request?.text_tracks, embedInfo.iframeSrc || "https://player.vimeo.com/"),
                 method: "third_party_embed_dom_parse",
                 embedUrl: embedInfo.iframeSrc,
                 pageUrl: embedInfo.pageUrl,
@@ -9655,6 +10025,435 @@ async function downloadHLSVideo(hlsUrl, fileName, options = {}) {
   }
 }
 
+// Download audio-only (.m4a) from an HLS stream (prefers separate TYPE=AUDIO track, else strips video from lowest variant)
+async function downloadHLSVideoAudioOnly(hlsUrl, fileName, hlsConfig = {}, options = {}) {
+  console.log(` Downloading audio-only from HLS: ${hlsUrl}`);
+  const abortSignal = options?.abortSignal || null;
+  const fetchWithSignal = (resource, init = {}) =>
+    fetch(resource, abortSignal ? { ...init, signal: abortSignal } : init);
+
+  assertVimeoUrlNotDrm(hlsUrl, "hls-audio");
+  let manifestUrl = hlsUrl;
+  let response = null;
+  for (const candidateUrl of collectHlsManifestCandidates(hlsUrl, hlsConfig)) {
+    response = await fetchWithSignal(candidateUrl);
+    if (response && response.ok) {
+      manifestUrl = candidateUrl;
+      break;
+    }
+  }
+  if (!response || !response.ok) {
+    throw new Error(`Failed to fetch HLS manifest for audio: ${response ? response.status : "no-response"}`);
+  }
+
+  const manifestContent = await response.text();
+  assertHlsManifestNotDrm(manifestContent, "hls-audio master");
+  const manifest = parseM3U8(manifestContent);
+
+  if (manifest.isMasterPlaylist && manifest.variants.length > 0) {
+    const masterLines = manifestContent.split("\n");
+    let audioVariantUrl = null;
+    for (const line of masterLines) {
+      if (!line.includes("EXT-X-MEDIA") || !line.includes("TYPE=AUDIO")) continue;
+      const uriMatch = line.match(/URI="([^"]+)"/);
+      if (!uriMatch || !uriMatch[1]) continue;
+      const candidate = new URL(uriMatch[1], manifestUrl).toString();
+      if (!audioVariantUrl || /DEFAULT=YES/i.test(line)) {
+        audioVariantUrl = candidate;
+        if (/DEFAULT=YES/i.test(line)) break;
+      }
+    }
+
+    if (audioVariantUrl) {
+      const audioResponse = await fetchWithSignal(audioVariantUrl);
+      if (!audioResponse.ok) {
+        throw new Error(`Failed to fetch HLS audio playlist: ${audioResponse.status}`);
+      }
+      const audioContent = await audioResponse.text();
+      assertHlsManifestNotDrm(audioContent, "hls-audio track");
+      const audioManifest = parseM3U8(audioContent);
+      const audioSegments = audioManifest.segments.map((segment) => ({
+        uri: new URL(segment.uri, audioVariantUrl).toString(),
+        type: "audio",
+        mimeType: "audio/mp4",
+      }));
+      if (audioManifest.initializationSegment) {
+        audioSegments.unshift({
+          uri: new URL(audioManifest.initializationSegment, audioVariantUrl).toString(),
+          type: "audio",
+          mimeType: "audio/mp4",
+          isInitializationSegment: true,
+        });
+      }
+      if (!audioSegments.length) {
+        throw createNoAudioTrackError("Audio playlist contained no segments.");
+      }
+      await downloadHLSSegments(audioSegments, fileName, audioManifest.totalDuration, {
+        ...options,
+        audioOnly: true,
+        streamFormat: audioManifest.initializationSegment ? "fmp4" : options?.streamFormat,
+        sourceUrl: audioVariantUrl,
+      });
+      return;
+    }
+
+    const hasAudio = await hlsStreamContainsAudio(manifestUrl, options).catch(() => false);
+    if (!hasAudio) {
+      throw createNoAudioTrackError("This video does not contain an audio track.");
+    }
+
+    const sortedLowestFirst = [...manifest.variants].sort((a, b) => {
+      const bwA = parseTrackMetric(a?.bandwidth || a?.avgBandwidth) || Number.MAX_SAFE_INTEGER;
+      const bwB = parseTrackMetric(b?.bandwidth || b?.avgBandwidth) || Number.MAX_SAFE_INTEGER;
+      return bwA - bwB;
+    });
+    const chosenVariant = sortedLowestFirst[0] || manifest.variants[0];
+    const variantUrl = new URL(chosenVariant.uri, manifestUrl).toString();
+    const variantResponse = await fetchWithSignal(variantUrl);
+    if (!variantResponse.ok) {
+      throw new Error(`Failed to fetch HLS variant for audio: ${variantResponse.status}`);
+    }
+    const variantContent = await variantResponse.text();
+    assertHlsManifestNotDrm(variantContent, "hls-audio variant");
+    const variantManifest = parseM3U8(variantContent);
+    const segments = variantManifest.segments.map((segment) => ({
+      uri: new URL(segment.uri, variantUrl).toString(),
+      type: "video",
+      mimeType: "video/mp4",
+    }));
+    if (variantManifest.initializationSegment) {
+      segments.unshift({
+        uri: new URL(variantManifest.initializationSegment, variantUrl).toString(),
+        type: "video",
+        mimeType: "video/mp4",
+        isInitializationSegment: true,
+      });
+    }
+    if (!segments.length) {
+      throw new Error("No playable segments found in HLS manifest");
+    }
+    await downloadHLSSegments(segments, fileName, variantManifest.totalDuration, {
+      ...options,
+      audioOnly: true,
+      streamFormat: variantManifest.initializationSegment ? "fmp4" : options?.streamFormat,
+      sourceUrl: variantUrl,
+    });
+    return;
+  }
+
+  if (manifest.segments.length > 0) {
+    const segments = manifest.segments.map((segment) => ({
+      uri: new URL(segment.uri, manifestUrl).toString(),
+      type: "audio",
+      mimeType: "audio/mp4",
+    }));
+    if (manifest.initializationSegment) {
+      segments.unshift({
+        uri: new URL(manifest.initializationSegment, manifestUrl).toString(),
+        type: "audio",
+        mimeType: "audio/mp4",
+        isInitializationSegment: true,
+      });
+    }
+    await downloadHLSSegments(segments, fileName, manifest.totalDuration, {
+      ...options,
+      audioOnly: true,
+      streamFormat: manifest.initializationSegment ? "fmp4" : options?.streamFormat,
+      sourceUrl: manifestUrl,
+    });
+    return;
+  }
+
+  throw new Error("No playable segments found in HLS manifest");
+}
+
+// Download progressive MP4 and extract only its audio track as .m4a via offscreen MediaBunny
+async function downloadProgressiveAudioOnly(url, fileName, options = {}) {
+  console.log(` Downloading progressive MP4 for audio extraction: ${url}`);
+  const forcedDownloadId = options?.downloadId != null ? String(options.downloadId) : null;
+  const abortSignal = options?.abortSignal || null;
+  const context = options?.downloadContext || (forcedDownloadId ? getContextById(forcedDownloadId) : null);
+  const audioDownloadId = forcedDownloadId || `audio_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+
+  if (abortSignal?.aborted) {
+    throw new Error("Download cancelled by user");
+  }
+  try { __downloadIdToName.set(String(audioDownloadId), fileName || "Audio.m4a"); } catch {}
+  if (context) linkContextId(context, audioDownloadId);
+
+  const boundUtils = createBoundUtils({ ...options, queueDownloadId: audioDownloadId }, { filename: fileName, downloadId: audioDownloadId });
+  let offscreenInfo = null;
+  const requestId = uuidv4();
+  const segmentsKey = `segments_${requestId}`;
+
+  try {
+    boundUtils.sendProgressUpdate(5, "Fetching media for audio extraction...", "", {
+      downloadId: audioDownloadId,
+      downloaded: 0,
+      total: 0,
+    });
+
+    let arrayBuffer = null;
+    try {
+      const resp = await fetch(url, abortSignal ? { signal: abortSignal } : {});
+      if (resp && resp.ok) {
+        if (resp.body && typeof resp.body.getReader === "function") {
+          const reader = resp.body.getReader();
+          const chunks = [];
+          const contentLength = Number(resp.headers?.get?.("Content-Length")) || 0;
+          let received = 0;
+          const onAbort = () => { try { reader.cancel("Download cancelled by user"); } catch (_) {} };
+          if (abortSignal) abortSignal.addEventListener("abort", onAbort, { once: true });
+          while (true) {
+            if (abortSignal?.aborted || __dmCancelledIds.has(audioDownloadId)) {
+              throw new Error("Download cancelled by user");
+            }
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.length) {
+              chunks.push(value);
+              received += value.length;
+              const pct = contentLength > 0 ? Math.min(80, (received / contentLength) * 80) : 35;
+              boundUtils.sendProgressUpdate(pct, "Downloading source media for audio...", "", {
+                downloadId: audioDownloadId,
+                downloaded: received,
+                total: contentLength,
+              });
+            }
+          }
+          arrayBuffer = await new Blob(chunks).arrayBuffer();
+        } else {
+          arrayBuffer = await resp.arrayBuffer();
+        }
+      }
+    } catch (fetchErr) {
+      if (isUserCancelledError(fetchErr) || abortSignal?.aborted) throw new Error("Download cancelled by user");
+      console.warn(" Direct progressive fetch failed, trying Vimeo frame fetch:", fetchErr?.message || fetchErr);
+    }
+
+    if (!arrayBuffer) {
+      const frameBuf = await fetchBinaryFromAnyVimeoFrame(url, {
+        frameUrl: options?.embedInfo?.iframeSrc || options?.embedUrl || null,
+        videoId: options?.embedInfo?.videoId || null,
+        frameId: options?.preferredFrameId,
+        strictFrameMatch: !!options?.strictFrameMatch,
+        targetTabId: options?.targetTabId || options?.embedInfo?.tabId || null,
+      });
+      if (frameBuf && frameBuf.byteLength) {
+        arrayBuffer = frameBuf;
+      }
+    }
+
+    if (!arrayBuffer || !arrayBuffer.byteLength) {
+      throw new Error("Failed to fetch media for audio extraction");
+    }
+
+    await set(`${segmentsKey}_0`, {
+      data: arrayBuffer,
+      segmentType: "video",
+      segmentIndex: 0,
+      mimeType: "video/mp4",
+      isInitSegment: false,
+    });
+
+    boundUtils.sendProgressUpdate(85, "Extracting audio track...", "", {
+      downloadId: audioDownloadId,
+      downloaded: arrayBuffer.byteLength,
+      total: arrayBuffer.byteLength,
+    });
+
+    const isCancelled = () => (
+      __dmCancelledIds.has(audioDownloadId) ||
+      Boolean(abortSignal?.aborted)
+    );
+
+    __lastActiveMergeId = audioDownloadId;
+    const response = await queueOffscreenProcessing(() => new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        chrome.runtime.onMessage.removeListener(responseListener);
+        clearInterval(cancelCheck);
+        reject(new Error("Offscreen audio extraction timeout"));
+      }, 300000);
+
+      const cancelCheck = setInterval(() => {
+        if (isCancelled()) {
+          clearTimeout(timeout);
+          clearInterval(cancelCheck);
+          chrome.runtime.onMessage.removeListener(responseListener);
+          reject(new Error("Download cancelled by user"));
+        }
+      }, 500);
+
+      const responseListener = (message) => {
+        if (message.type === "MERGE_SEGMENTS_RESPONSE" && message.requestId === requestId) {
+          clearTimeout(timeout);
+          clearInterval(cancelCheck);
+          chrome.runtime.onMessage.removeListener(responseListener);
+          if (message.success) {
+            resolve(message);
+          } else {
+            const errMsg = message.error?.message || "Audio extraction failed";
+            reject(errMsg.includes("NO_AUDIO_TRACK") ? createNoAudioTrackError(errMsg) : new Error(errMsg));
+          }
+        }
+      };
+
+      chrome.runtime.onMessage.addListener(responseListener);
+      offscreenInfo = registerOffscreenRequest({
+        requestId,
+        aliases: [audioDownloadId, forcedDownloadId].filter((id) => id != null),
+        metadata: { segmentsKey, totalSegments: 1, type: "audio-only" },
+      });
+
+      chrome.runtime.sendMessage({
+        type: "MERGE_SEGMENTS_FASTSTREAM",
+        requestId,
+        segmentsKey,
+        fileName,
+        totalSegments: 1,
+        totalDuration: null,
+        streamFormat: "mp4",
+        sourceUrl: url,
+        audioOnly: true,
+        isSingleMediaFile: true,
+      }).catch(() => {});
+    }));
+
+    if (!response?.success || !response?.downloadInitiated) {
+      throw new Error("Audio download failed to initiate");
+    }
+
+    boundUtils.sendProgressUpdate(100, "Completed", "", {
+      downloadId: audioDownloadId,
+      filename: fileName,
+      downloaded: arrayBuffer.byteLength,
+      total: arrayBuffer.byteLength,
+      awaitingUserInteraction: false,
+    });
+    boundUtils.sendProgressToContentScript(fileName, arrayBuffer.byteLength, arrayBuffer.byteLength, 100, "Completed", { awaitingUserInteraction: false });
+    boundUtils.sendDownloadComplete(`Audio download completed: ${fileName}`);
+  } finally {
+    if (offscreenInfo) unregisterOffscreenRequest(offscreenInfo);
+  }
+}
+
+// Download subtitles (.vtt) from Vimeo text_tracks or HLS subtitle playlist
+async function downloadSubtitlesTrack(videoInfo, selectedSubtitleTrack = null, options = {}) {
+  const abortSignal = options?.abortSignal || null;
+  const fetchText = async (targetUrl) => {
+    for (const creds of ["omit", "include"]) {
+      try {
+        const resp = await fetch(targetUrl, {
+          credentials: creds,
+          ...(abortSignal ? { signal: abortSignal } : {}),
+        });
+        if (resp && resp.ok) {
+          return await resp.text();
+        }
+      } catch (err) {
+        if (isUserCancelledError(err) || abortSignal?.aborted) {
+          throw new Error("Download cancelled by user");
+        }
+      }
+    }
+    const buf = await fetchBinaryFromAnyVimeoFrame(targetUrl, {
+      frameUrl: options?.embedInfo?.iframeSrc || videoInfo?.embedUrl || null,
+      videoId: options?.embedInfo?.videoId || videoInfo?.id || null,
+      frameId: options?.preferredFrameId,
+      strictFrameMatch: !!options?.strictFrameMatch,
+      targetTabId: options?.targetTabId || options?.embedInfo?.tabId || null,
+    });
+    if (buf && buf.byteLength) {
+      return new TextDecoder("utf-8").decode(buf);
+    }
+    return null;
+  };
+
+  let tracks = Array.isArray(videoInfo?.textTracks) ? [...videoInfo.textTracks] : [];
+  if (!tracks.length && Array.isArray(videoInfo?.config?.request?.text_tracks)) {
+    tracks = normalizeTextTracks(
+      videoInfo.config.request.text_tracks,
+      videoInfo.config_url || videoInfo.embedUrl || "https://player.vimeo.com/"
+    );
+  }
+  if (!tracks.length && videoInfo?.hlsUrl) {
+    try {
+      const hlsText = await fetchText(String(videoInfo.hlsUrl));
+      if (hlsText) {
+        tracks = extractSubtitlesFromHlsManifest(String(videoInfo.hlsUrl), hlsText);
+      }
+    } catch (_) {}
+  }
+
+  let chosenTrack = null;
+  if (selectedSubtitleTrack && selectedSubtitleTrack.url) {
+    chosenTrack =
+      tracks.find(
+        (t) =>
+          t.url === selectedSubtitleTrack.url ||
+          (selectedSubtitleTrack.id && t.id === String(selectedSubtitleTrack.id))
+      ) || selectedSubtitleTrack;
+  } else {
+    chosenTrack = tracks.find((t) => t.isDefault) || tracks[0] || null;
+  }
+
+  if (!chosenTrack || !chosenTrack.url) {
+    throw new Error("No subtitles available for this video.");
+  }
+
+  let trackUrl = String(chosenTrack.url);
+  if (trackUrl.startsWith("//")) trackUrl = `https:${trackUrl}`;
+  else if (trackUrl.startsWith("/")) {
+    const base = trackUrl.startsWith("/texttrack/")
+      ? "https://player.vimeo.com/"
+      : (videoInfo?.embedUrl || "https://player.vimeo.com/");
+    trackUrl = new URL(trackUrl, base).toString();
+  }
+
+  let subtitleContent = await fetchText(trackUrl);
+  if (subtitleContent == null) {
+    throw new Error("Failed to download subtitles file.");
+  }
+
+  // If the subtitle URL points to an HLS subtitle playlist (.m3u8), fetch and merge its VTT segments.
+  if (/^\s*#EXTM3U/i.test(subtitleContent) && /#EXTINF/i.test(subtitleContent)) {
+    const parsedSubPlaylist = parseM3U8(subtitleContent);
+    const segmentContents = [];
+    for (const seg of parsedSubPlaylist.segments || []) {
+      if (abortSignal?.aborted) throw new Error("Download cancelled by user");
+      const segUrl = new URL(seg.uri, trackUrl).toString();
+      const segText = await fetchText(segUrl);
+      if (segText) segmentContents.push(segText);
+    }
+    if (!segmentContents.length) {
+      throw new Error("Subtitle playlist contained no segments.");
+    }
+    const mergedParts = ["WEBVTT\n"];
+    for (const part of segmentContents) {
+      const cleaned = String(part)
+        .replace(/^\uFEFF?WEBVTT[^\n]*(?:\r?\n)*/i, "")
+        .replace(/^X-TIMESTAMP-MAP=[^\n]*(?:\r?\n)*/gim, "")
+        .trim();
+      if (cleaned) mergedParts.push(cleaned);
+    }
+    subtitleContent = mergedParts.join("\n\n") + "\n";
+  }
+
+  const baseTitle = sanitizeFileName(videoInfo?.title || "Subtitles");
+  const langTag = sanitizeFileName(chosenTrack.lang || chosenTrack.label || "");
+  const ext = /\.srt(?:$|[?#])/i.test(trackUrl) ? ".srt" : ".vtt";
+  const fileName = `${baseTitle}${langTag ? `_${langTag}` : ""}${ext}`;
+
+  try {
+    if (options?.downloadId != null) {
+      __downloadIdToName.set(String(options.downloadId), fileName);
+    }
+  } catch (_) {}
+
+  const blob = new Blob([subtitleContent], { type: "text/vtt;charset=utf-8" });
+  await saveBlobViaChromeDownloads(blob, fileName, options);
+}
+
 // Sanitize filename
 function sanitizeFileName(title) {
   if (!title) return "Untitled_Video";
@@ -9696,8 +10495,11 @@ try {
             if (!desiredName) {
               // Fallback to any known title on the registry entry
               const entry = downloadTaskRegistry.get(String(extId));
-              if (entry?.videoInfo?.title) {
-                desiredName = sanitizeFileName(entry.videoInfo.title) + '.mp4';
+              const fallbackTitle = entry?.videoInfo?.videoInfo?.title || entry?.videoInfo?.title;
+              if (fallbackTitle) {
+                const dlType = entry?.videoInfo?.downloadType;
+                const fallbackExt = dlType === 'audio' ? '.m4a' : (dlType === 'subtitles' ? '.vtt' : '.mp4');
+                desiredName = sanitizeFileName(fallbackTitle) + fallbackExt;
               }
             }
           }
@@ -11948,12 +12750,22 @@ function handleRequest(request, sender, sendResponse) {
               ? request.selectedQualityIndex
               : null
           );
+          const downloadType =
+            request.downloadType === 'audio' || request.downloadType === 'subtitles'
+              ? request.downloadType
+              : 'video';
+          const selectedSubtitleTrack =
+            downloadType === 'subtitles' && request.selectedSubtitleTrack && typeof request.selectedSubtitleTrack === 'object'
+              ? request.selectedSubtitleTrack
+              : null;
 
           const taskPayload = {
             id: downloadId,
             url: downloadUrl || request.url,
             videoInfo: request.videoInfo || null,
             selectedQualityIndex: normalizedRequestQualityIndex,
+            downloadType,
+            selectedSubtitleTrack,
             password: request.password || null,
             embedInfo,
             targetTabId: tabIdForDownload,
@@ -11963,9 +12775,14 @@ function handleRequest(request, sender, sendResponse) {
 
           // Same-asset admission: reserve synchronously right before the Auth call. The key is built from the same
           // sources as the Auth call minus the fresh per-request downloadId (taskPayload.id), which made every
-          // click a distinct key; the selected quality stays part of the key so distinct formats remain independent.
+          // click a distinct key; the selected quality/format stays part of the key so distinct formats remain independent.
+          const formatKeySuffix = downloadType === 'subtitles'
+            ? `|subtitles:${selectedSubtitleTrack?.id || selectedSubtitleTrack?.lang || selectedSubtitleTrack?.url || 'default'}`
+            : downloadType === 'audio'
+              ? '|audio'
+              : `|quality:${normalizedRequestQualityIndex ?? 'default'}`;
           const reservationKey = buildTrialDownloadAccessContext({ ...taskPayload, id: null }, embedInfo, request).assetKey
-            + '|quality:' + (normalizedRequestQualityIndex ?? 'default');
+            + formatKeySuffix;
           const reservation = downloadTaskRegistry.reserveAssetKey(reservationKey);
           if (!reservation.ok) {
             sendResponse({ success: false, error: reservation.reason === 'active' ? ACTIVE_DOWNLOAD_ERROR : MISSING_ASSET_KEY_ERROR });

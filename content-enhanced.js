@@ -39,10 +39,37 @@ const U = (() => {
       fps: s?.fps || null,
       profile: s?.profile || null,
     })).filter((x) => x.url);
+  const normalizeTextTracks = (arr, baseUrl = document.location.href) => {
+    if (!Array.isArray(arr)) return [];
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < arr.length; i++) {
+      const t = arr[i];
+      if (!t || !t.url) continue;
+      let resolvedUrl = toStr(t.url).trim();
+      if (!resolvedUrl) continue;
+      try {
+        if (resolvedUrl.startsWith("//")) resolvedUrl = "https:" + resolvedUrl;
+        else if (resolvedUrl.startsWith("/texttrack/")) resolvedUrl = new URL(resolvedUrl, "https://player.vimeo.com/").toString();
+        else resolvedUrl = new URL(resolvedUrl, baseUrl || "https://player.vimeo.com/").toString();
+      } catch {}
+      if (seen.has(resolvedUrl)) continue;
+      seen.add(resolvedUrl);
+      out.push({
+        id: t.id != null ? String(t.id) : String(i),
+        lang: toStr(t.lang).trim(),
+        label: toStr(t.label || t.lang || `Track ${i + 1}`).trim(),
+        kind: toStr(t.kind || "subtitles").trim(),
+        url: resolvedUrl,
+        isDefault: Boolean(t.default),
+      });
+    }
+    return out;
+  };
 
   return {
     toStr, isNum, isObj, first, clamp, safeJson, pick, qs, qsa, has, once, sleep,
-    parseUrl, cleanAmp, chooseFromCdns, mapProgressive
+    parseUrl, cleanAmp, chooseFromCdns, mapProgressive, normalizeTextTracks
   };
 })();
 
@@ -179,6 +206,11 @@ function extractFromPlayerConfigLike(playerConfig, base = {}) {
         if (U.isObj(val)) deepScan(val, p);
       }
     })(playerConfig);
+  }
+
+  if (Array.isArray(playerConfig.request?.text_tracks)) {
+    const tracks = U.normalizeTextTracks(playerConfig.request.text_tracks, window.location.href);
+    if (tracks.length) info.textTracks = tracks;
   }
 
   if (info.id) {

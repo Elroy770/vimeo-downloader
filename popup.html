@@ -118,6 +118,26 @@
           <span class="btn-icon">&darr;</span>
         </button>
 
+        <div id="extraDownloadsSection" class="extra-downloads-section hidden">
+          <button id="downloadAudioBtn" class="download-btn secondary-download-btn hidden" disabled>
+            <span class="btn-text">Download Audio Only (M4A)</span>
+            <span class="btn-icon">&darr;</span>
+          </button>
+
+          <div id="subtitleSection" class="subtitle-section hidden">
+            <div id="subtitleSelectRow" class="subtitle-select-row hidden">
+              <label for="subtitleSelect">Subtitles:</label>
+              <select id="subtitleSelect" class="quality-select">
+                <option value="">Loading subtitles...</option>
+              </select>
+            </div>
+            <button id="downloadSubtitlesBtn" class="download-btn secondary-download-btn" disabled>
+              <span class="btn-text">Download Subtitles</span>
+              <span class="btn-icon">&darr;</span>
+            </button>
+          </div>
+        </div>
+
         <div id="progress" class="progress-container hidden">
           <div class="progress-bar">
             <div id="progressFill" class="progress-fill"></div>

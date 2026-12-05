@@ -278,6 +278,64 @@ body {
 .download-btn .btn-icon svg { width: 16px; height: 16px; display: block; }
 .download-btn .btn-text { font-size: inherit; font-weight: inherit; }
 
+/* Audio-only and subtitles download controls */
+.extra-downloads-section {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.subtitle-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: var(--bg-darker) !important;
+  border: 1px solid var(--border-dark) !important;
+  border-radius: 8px;
+}
+
+.subtitle-select-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.subtitle-select-row label {
+  color: var(--text-primary) !important;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.download-btn.secondary-download-btn {
+  background: var(--bg-darker) !important;
+  color: var(--brand-accent) !important;
+  border: 1px solid color-mix(in srgb, var(--brand-accent) 60%, var(--border-dark)) !important;
+  font-size: 14px !important;
+  font-weight: 600 !important;
+  min-height: 40px;
+  margin-top: 0;
+}
+
+.download-btn.secondary-download-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--brand-accent) 14%, var(--bg-darker)) !important;
+  border-color: var(--brand-accent) !important;
+  color: var(--text-primary) !important;
+}
+
+.download-btn.secondary-download-btn:active:not(:disabled),
+.download-btn.secondary-download-btn:focus {
+  border: 1px solid var(--brand-accent) !important;
+}
+
+.download-btn.secondary-download-btn:disabled {
+  background: var(--bg-darker) !important;
+  border-color: var(--border-dark) !important;
+  color: var(--text-muted) !important;
+  opacity: 0.65;
+}
+
 /* Remove any separator lines beneath the button area */
 .footer { border-top: none !important; }
 
