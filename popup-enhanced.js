@@ -243,11 +243,26 @@ document.addEventListener("DOMContentLoaded", () => {
     // Extract Vimeo cookies for authenticated downloads
     let cookiesString = "";
     try {
-      const cookies = await chrome.cookies.getAll({ domain: "vimeo.com" });
-      if (cookies && cookies.length > 0) {
+      // Gather cookies from all Vimeo-related domains (main site + player subdomain)
+      const seen = new Set();
+      const allCookies = [];
+      const queries = [
+        { url: "https://vimeo.com/" },
+        { url: "https://player.vimeo.com/" },
+        { domain: "vimeo.com" },
+        { domain: ".vimeo.com" }
+      ];
+      for (const q of queries) {
+        const list = await chrome.cookies.getAll(q).catch(() => []);
+        for (const c of list || []) {
+          const key = `${c.name}|${c.domain}|${c.path}`;
+          if (!seen.has(key)) { seen.add(key); allCookies.push(c); }
+        }
+      }
+      if (allCookies.length > 0) {
         // Convert to Netscape cookies format for yt-dlp
         const lines = ["# Netscape HTTP Cookie File"];
-        cookies.forEach(c => {
+        allCookies.forEach(c => {
           // Netscape format: domain must start with . iff tailmatch is TRUE
           let domain = c.domain;
           const tailMatch = c.hostOnly ? "FALSE" : "TRUE";
