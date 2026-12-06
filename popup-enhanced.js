@@ -49,6 +49,15 @@ document.addEventListener("DOMContentLoaded", () => {
   const serverDownloadAudioBtn = document.getElementById("serverDownloadAudioBtn");
   const serverDownloadSubtitlesBtn = document.getElementById("serverDownloadSubtitlesBtn");
   const serverStatus = document.getElementById("serverStatus");
+  // Folder browser elements
+  const browseFoldersBtn = document.getElementById("browseFoldersBtn");
+  const folderBrowser = document.getElementById("folderBrowser");
+  const folderBackBtn = document.getElementById("folderBackBtn");
+  const folderRefreshBtn = document.getElementById("folderRefreshBtn");
+  const currentFolderPath = document.getElementById("currentFolderPath");
+  const folderList = document.getElementById("folderList");
+  const newFolderInput = document.getElementById("newFolderInput");
+  const createFolderBtn = document.getElementById("createFolderBtn");
   console.log("🔍 Cancel button element found:", cancelBtn);
 
   let currentVideoInfo = null;
@@ -93,6 +102,103 @@ document.addEventListener("DOMContentLoaded", () => {
     serverStatus.classList.add("hidden");
   }
 
+  // Folder browser functionality
+  let currentBrowsePath = "";
+  
+  async function loadFolders(path = "") {
+    const serverUrl = serverUrlInput?.value.trim();
+    if (!serverUrl) {
+      showServerStatus("Please enter server URL first", "error");
+      return;
+    }
+    
+    currentFolderPath.textContent = path ? `ono/mechina/${path}` : "ono/mechina";
+    folderList.innerHTML = '<div class="folder-item">Loading...</div>';
+    
+    try {
+      const url = path ? `${serverUrl}/drive-folders?path=${encodeURIComponent(path)}` : `${serverUrl}/drive-folders`;
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`Server error: ${response.status}`);
+      const data = await response.json();
+      
+      folderList.innerHTML = "";
+      if (data.folders.length === 0) {
+        folderList.innerHTML = '<div class="folder-item" style="opacity:0.6">No folders</div>';
+      } else {
+        data.folders.forEach(folder => {
+          const item = document.createElement("div");
+          item.className = "folder-item";
+          item.innerHTML = `<span class="folder-item-icon">📁</span><span class="folder-item-name">${folder}</span>`;
+          item.addEventListener("click", () => {
+            const newPath = path ? `${path}/${folder}` : folder;
+            currentBrowsePath = newPath;
+            loadFolders(newPath);
+          });
+          item.addEventListener("dblclick", () => {
+            const fullPath = path ? `${path}/${folder}` : folder;
+            driveFolderInput.value = fullPath;
+            saveServerSettings();
+            folderBrowser.classList.add("hidden");
+          });
+          folderList.appendChild(item);
+        });
+      }
+    } catch (e) {
+      folderList.innerHTML = `<div class="folder-item" style="color:#e57373">Error: ${e.message}</div>`;
+    }
+  }
+  
+  function toggleFolderBrowser() {
+    const isHidden = folderBrowser.classList.contains("hidden");
+    if (isHidden) {
+      folderBrowser.classList.remove("hidden");
+      // Start from current drive folder value or root
+      const currentPath = driveFolderInput?.value.trim() || "";
+      // Remove ono/mechina prefix if present
+      let browsePath = currentPath.replace(/^ono\/mechina\/?/, "");
+      currentBrowsePath = browsePath;
+      loadFolders(browsePath);
+    } else {
+      folderBrowser.classList.add("hidden");
+    }
+  }
+  
+  async function createNewFolder() {
+    const serverUrl = serverUrlInput?.value.trim();
+    const folderName = newFolderInput?.value.trim();
+    
+    if (!serverUrl) {
+      showServerStatus("Please enter server URL first", "error");
+      return;
+    }
+    if (!folderName) {
+      showServerStatus("Please enter folder name", "error");
+      newFolderInput?.focus();
+      return;
+    }
+    
+    const fullPath = currentBrowsePath ? `${currentBrowsePath}/${folderName}` : folderName;
+    
+    try {
+      const response = await fetch(`${serverUrl}/create-folder`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: fullPath })
+      });
+      
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.error || `Server error: ${response.status}`);
+      }
+      
+      newFolderInput.value = "";
+      showServerStatus(`Folder "${folderName}" created`, "success");
+      loadFolders(currentBrowsePath);
+    } catch (e) {
+      showServerStatus(`Failed to create folder: ${e.message}`, "error");
+    }
+  }
+
   async function handleServerDownload(type) {
     const serverUrl = serverUrlInput?.value.trim();
     const driveFolder = driveFolderInput?.value.trim();
@@ -116,8 +222,17 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
     
-    // Extract Vimeo URL - use the page URL or video info URL
-    let vimeoUrl = currentVideoInfo.videoUrl || currentTab.url;
+    // Extract Vimeo URL from video info - construct from video ID
+    let vimeoUrl = null;
+    const videoId = currentVideoInfo.id || currentVideoInfo.videoId;
+    if (videoId) {
+      vimeoUrl = `https://vimeo.com/${videoId}`;
+    } else if (currentVideoInfo.embedUrl || currentVideoInfo.iframeSrc) {
+      vimeoUrl = currentVideoInfo.embedUrl || currentVideoInfo.iframeSrc;
+    } else {
+      showServerStatus("Cannot determine Vimeo video URL", "error");
+      return;
+    }
     
     // For selected quality
     let quality = "";
@@ -1004,6 +1119,31 @@ document.addEventListener("DOMContentLoaded", () => {
   if (driveFolderInput) {
     driveFolderInput.addEventListener("change", saveServerSettings);
     driveFolderInput.addEventListener("blur", saveServerSettings);
+  }
+  // Folder browser buttons
+  if (browseFoldersBtn) {
+    browseFoldersBtn.addEventListener("click", toggleFolderBrowser);
+  }
+  if (folderBackBtn) {
+    folderBackBtn.addEventListener("click", () => {
+      if (currentBrowsePath) {
+        const parts = currentBrowsePath.split("/");
+        parts.pop();
+        currentBrowsePath = parts.join("/");
+        loadFolders(currentBrowsePath);
+      }
+    });
+  }
+  if (folderRefreshBtn) {
+    folderRefreshBtn.addEventListener("click", () => loadFolders(currentBrowsePath));
+  }
+  if (createFolderBtn) {
+    createFolderBtn.addEventListener("click", createNewFolder);
+  }
+  if (newFolderInput) {
+    newFolderInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") createNewFolder();
+    });
   }
   qualitySelect.addEventListener("change", () => {
     updateDisplayedQuality();

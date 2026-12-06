@@ -20,7 +20,7 @@ PORT = 18080
 HOST = "0.0.0.0"
 TEMP_DIR = "/tmp/vimeo_downloads"
 DRIVE_REMOTE = "google_drive:"
-DRIVE_BASE = "ynr-lessons"
+DRIVE_BASE = "ono/mechina"  # Default base folder for course videos
 
 # Ensure temp directory exists
 os.makedirs(TEMP_DIR, exist_ok=True)
@@ -182,10 +182,15 @@ class VimeoHandler(BaseHTTPRequestHandler):
             return
         
         if parsed.path == "/drive-folders":
-            # List folders in Drive base
+            # List folders in Drive base or subpath
+            query = parse_qs(parsed.query)
+            subpath = query.get("path", [""])[0].strip()
+            base_path = DRIVE_REMOTE_PATH
+            if subpath:
+                base_path = f"{DRIVE_REMOTE_PATH}/{subpath}"
             try:
                 result = subprocess.run(
-                    ["rclone", "lsd", DRIVE_REMOTE_PATH],
+                    ["rclone", "lsd", base_path],
                     capture_output=True, text=True, timeout=30
                 )
                 folders = []
@@ -193,7 +198,7 @@ class VimeoHandler(BaseHTTPRequestHandler):
                     parts = line.split(None, 3)
                     if len(parts) >= 4:
                         folders.append(parts[3])
-                self.send_json({"folders": folders})
+                self.send_json({"folders": folders, "path": subpath})
             except Exception as e:
                 self.send_json({"error": str(e)}, 500)
             return
@@ -237,6 +242,36 @@ class VimeoHandler(BaseHTTPRequestHandler):
             thread.start()
             
             self.send_json({"job_id": job_id, "status": "queued"})
+            return
+        
+        if parsed.path == "/create-folder":
+            length = int(self.headers.get('Content-Length', 0))
+            body = self.rfile.read(length) if length > 0 else b'{}'
+            
+            try:
+                data = json.loads(body.decode('utf-8'))
+            except:
+                self.send_json({"error": "Invalid JSON"}, 400)
+                return
+            
+            folder_path = data.get("path", "").strip()
+            if not folder_path:
+                self.send_json({"error": "Path is required"}, 400)
+                return
+            
+            # Create folder using rclone mkdir
+            full_path = f"{DRIVE_REMOTE_PATH}/{folder_path}" if folder_path else DRIVE_REMOTE_PATH
+            try:
+                result = subprocess.run(
+                    ["rclone", "mkdir", full_path],
+                    capture_output=True, text=True, timeout=30
+                )
+                if result.returncode == 0:
+                    self.send_json({"success": True, "path": folder_path})
+                else:
+                    self.send_json({"error": result.stderr[:500]}, 500)
+            except Exception as e:
+                self.send_json({"error": str(e)}, 500)
             return
         
         self.send_json({"error": "Not found"}, 404)

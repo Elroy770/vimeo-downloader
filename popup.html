@@ -146,7 +146,20 @@
             </div>
             <div class="server-setting-row">
               <label for="driveFolderInput">Drive Folder:</label>
-              <input type="text" id="driveFolderInput" placeholder="ynr-lessons/PROJECT_NAME" class="server-input">
+              <input type="text" id="driveFolderInput" placeholder="ono/mechina/COURSE_NAME" class="server-input">
+              <button id="browseFoldersBtn" class="browse-folders-btn" title="Browse folders">📁</button>
+            </div>
+          </div>
+          <div id="folderBrowser" class="folder-browser hidden">
+            <div class="folder-browser-header">
+              <button id="folderBackBtn" class="folder-nav-btn" title="Back">←</button>
+              <span id="currentFolderPath" class="current-folder-path">ono/mechina</span>
+              <button id="folderRefreshBtn" class="folder-nav-btn" title="Refresh">⟳</button>
+            </div>
+            <div id="folderList" class="folder-list"></div>
+            <div class="folder-create-row">
+              <input type="text" id="newFolderInput" placeholder="New folder name" class="server-input">
+              <button id="createFolderBtn" class="create-folder-btn">Create</button>
             </div>
           </div>
           <div class="server-buttons">
