@@ -248,8 +248,14 @@ document.addEventListener("DOMContentLoaded", () => {
         // Convert to Netscape cookies format for yt-dlp
         const lines = ["# Netscape HTTP Cookie File"];
         cookies.forEach(c => {
-          const domain = c.domain.startsWith(".") ? c.domain : "." + c.domain;
+          // Netscape format: domain must start with . iff tailmatch is TRUE
+          let domain = c.domain;
           const tailMatch = c.hostOnly ? "FALSE" : "TRUE";
+          if (tailMatch === "TRUE" && !domain.startsWith(".")) {
+            domain = "." + domain;
+          } else if (tailMatch === "FALSE" && domain.startsWith(".")) {
+            domain = domain.substring(1);
+          }
           const path = c.path;
           const secure = c.secure ? "TRUE" : "FALSE";
           const expiry = c.expirationDate ? Math.floor(c.expirationDate) : 0;
