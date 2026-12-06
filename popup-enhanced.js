@@ -240,6 +240,27 @@ document.addEventListener("DOMContentLoaded", () => {
       quality = qualitySelect.value;
     }
     
+    // Extract Vimeo cookies for authenticated downloads
+    let cookiesString = "";
+    try {
+      const cookies = await chrome.cookies.getAll({ domain: "vimeo.com" });
+      if (cookies && cookies.length > 0) {
+        // Convert to Netscape cookies format for yt-dlp
+        const lines = ["# Netscape HTTP Cookie File"];
+        cookies.forEach(c => {
+          const domain = c.domain.startsWith(".") ? c.domain : "." + c.domain;
+          const tailMatch = c.hostOnly ? "FALSE" : "TRUE";
+          const path = c.path;
+          const secure = c.secure ? "TRUE" : "FALSE";
+          const expiry = c.expirationDate ? Math.floor(c.expirationDate) : 0;
+          lines.push(`${domain}\t${tailMatch}\t${path}\t${secure}\t${expiry}\t${c.name}\t${c.value}`);
+        });
+        cookiesString = lines.join("\n");
+      }
+    } catch (e) {
+      console.log("Could not get cookies:", e);
+    }
+    
     showServerStatus("Sending download request to server...", "info");
     
     try {
@@ -250,7 +271,8 @@ document.addEventListener("DOMContentLoaded", () => {
           url: vimeoUrl,
           type: type,
           quality: quality,
-          drive_folder: driveFolder
+          drive_folder: driveFolder,
+          cookies: cookiesString || undefined
         })
       });
       

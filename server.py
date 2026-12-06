@@ -45,12 +45,13 @@ REMOTE_NAME = get_remote_name()
 DRIVE_REMOTE_PATH = f"{REMOTE_NAME}:{DRIVE_BASE}"
 
 class DownloadJob:
-    def __init__(self, job_id, url, download_type, quality, drive_folder):
+    def __init__(self, job_id, url, download_type, quality, drive_folder, cookies=None):
         self.job_id = job_id
         self.url = url
         self.download_type = download_type  # video, audio, subtitles
         self.quality = quality
         self.drive_folder = drive_folder
+        self.cookies = cookies  # Netscape cookies format string
         self.status = "queued"
         self.progress = 0
         self.message = ""
@@ -92,6 +93,14 @@ def download_with_ytdlp(job: DownloadJob):
     
     # Build yt-dlp command
     cmd = ["yt-dlp", "--no-warnings", "-o", os.path.join(job_dir, "%(title)s.%(ext)s")]
+    
+    # Handle cookies if provided
+    cookies_file = None
+    if job.cookies:
+        cookies_file = os.path.join(job_dir, "cookies.txt")
+        with open(cookies_file, "w") as f:
+            f.write(job.cookies)
+        cmd.extend(["--cookies", cookies_file])
     
     if job.download_type == "video":
         if job.quality and job.quality != "best":
@@ -222,6 +231,7 @@ class VimeoHandler(BaseHTTPRequestHandler):
             download_type = data.get("type", "video").strip().lower()
             quality = data.get("quality", "").strip()
             drive_folder = data.get("drive_folder", "").strip()
+            cookies = data.get("cookies", "").strip() if data.get("cookies") else None
             
             if not url:
                 self.send_json({"error": "URL is required"}, 400)
@@ -232,7 +242,7 @@ class VimeoHandler(BaseHTTPRequestHandler):
                 return
             
             job_id = str(uuid.uuid4())[:8]
-            job = DownloadJob(job_id, url, download_type, quality, drive_folder)
+            job = DownloadJob(job_id, url, download_type, quality, drive_folder, cookies)
             
             with jobs_lock:
                 jobs[job_id] = job
