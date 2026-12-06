@@ -126,34 +126,63 @@ Unrelated to Vimeo — don't conflate the two.
 - Fix (`6a9ad3c`): set tailmatch from `c.hostOnly`; add/remove leading dot
   to match.
 
-### Error 5 — CURRENT / UNRESOLVED: "עדיין לא עובד" (still not working)
+### Error 5 — "עדיין לא עובד" (still not working) — **RESOLVED 06/12/2026**
 
-User still cannot download after Error 4 fix. Likely candidates, in order:
+Root cause found by direct experimentation (not user error):
 
-1. **Extension not reloaded** — after each commit the user must press
-   *Reload* on `chrome://extensions`; old popup code keeps running otherwise.
-2. **Not logged into vimeo.com** in the browser profile running the
-   extension (cookies empty → unauthenticated yt-dlp → Error 3 again).
-3. **Cookie scope too narrow** — `getAll({domain:"vimeo.com"})` may miss
-   cookies stored for subdomains (e.g. `.vimeo.com` vs `vimeo.com` host-only
-   variants) or the `player.vimeo.com` domain used by embeds. Try
-   `chrome.cookies.getAll({url:"https://vimeo.com/"})` plus explicit
-   subdomain queries, or iterate known domains.
-4. **Session cookies** (`expirationDate` undefined → expiry `0`) may be
-   rejected/skipped by yt-dlp/cookiejar; consider filtering or using a
-   far-future expiry.
-5. **Server-side yt-dlp age** — system `yt-dlp` may be old relative to
-   Vimeo's current player config; upgrade via `pip` binary in
-   `~/.local/bin` if errors mention extractor issues.
-6. **Ono embeds may use a Vimeo "OTT"/private-hosting config** where even a
-   logged-in personal account lacks access — the *course portal* token,
-   not vimeo cookies, may gate the video. In that case the extension's own
-   local download path (which fetches with the page's context) works but
-   the server path cannot, regardless of cookies.
+**The Ono videos are domain-whitelisted embeds**
+(`"embed_permission":"whitelist"` in the Vimeo player config). They are
+only playable when embedded on `yedion.ono.ac.il`. Consequences:
 
-**Next debugging step (do this first):** get the *exact* current error text
-from the popup status line / server job message. It distinguishes cases
-2/3 (yt-dlp auth errors) from 6 (Vimeo 403/not-found) from 1 (stale code).
+- yt-dlp fetching `https://vimeo.com/<id>` → *"web client only works when
+  logged-in"* — misleading message; even valid Vimeo cookies would not fix
+  it, because access is granted by **embedding domain**, not by account.
+- The user is **not logged into vimeo.com at all** — by design; they only
+  ever access content through the college portal. Cookie extraction was a
+  dead end (kept in code, harmless, helps for genuinely private videos).
+- `https://player.vimeo.com/video/<id>` without proper context → 403 /
+  *"Because of its privacy settings…"* page.
+- oEmbed confirms: `"domain_status_code": 403`.
+
+**The fix (commit `950f11c`):**
+
+1. Extension prefers the **embed URL** (contains `?h=<hash>`, e.g.
+   `https://player.vimeo.com/video/1246479834?h=9a8a5a3b39`) over
+   `vimeo.com/<id>`.
+2. Extension extracts the **origin of the embedding page**
+   (`currentVideoInfo.pageUrl` or tab URL) and sends it as `referrer`.
+3. Server passes `--referer <origin>` to yt-dlp.
+
+With Referer set, Vimeo serves the player config
+(`/video/<id>/config` returns full JSON incl. DASH/HLS URLs) and yt-dlp
+extracts/downloads HLS streams normally.
+
+**Manual verification (video 1246479834, "מקורות המשפט - מבוא ציון סופי"):**
+
+```bash
+yt-dlp --referer "https://yedion.ono.ac.il/" \
+  -f "bestvideo[height<=720]+bestaudio/best[height<=720]" \
+  --merge-output-format mp4 \
+  "https://player.vimeo.com/video/1246479834?h=9a8a5a3b39"
+# → 459 MB, h264 1340x720 + AAC, 3719 s. Uploaded to
+#   google_drive:ono/mechina/מקורות המשפט - מבוא/
+```
+
+Format note: streams are **video-only + separate audio** (HLS), so plain
+`best[height<=720]` fails with "Requested format is not available" — must
+use `bestvideo+bestaudio` merging (server.py already does this).
+
+Config-fetch trick (useful for debugging any Vimeo embed):
+
+```bash
+curl -H "Referer: https://yedion.ono.ac.il/" \
+     "https://player.vimeo.com/video/<id>/config"
+```
+
+Remaining caveat: the `h=` hash and signed CDN URLs expire (config
+`expires` ≈ 4 h). The extension reads them fresh from the live page each
+time, so this is fine in normal use — but a *saved* embed URL may stop
+working later. If that happens, reload the course page and retry.
 
 ---
 
