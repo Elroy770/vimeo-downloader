@@ -222,16 +222,26 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
     
-    // Extract Vimeo URL from video info - construct from video ID
+    // Extract Vimeo URL from video info - prefer embed URL (contains hash for private videos)
     let vimeoUrl = null;
+    const embedUrl = currentVideoInfo.embedUrl || currentVideoInfo.iframeSrc;
     const videoId = currentVideoInfo.id || currentVideoInfo.videoId;
-    if (videoId) {
+    if (embedUrl) {
+      vimeoUrl = embedUrl;
+    } else if (videoId) {
       vimeoUrl = `https://vimeo.com/${videoId}`;
-    } else if (currentVideoInfo.embedUrl || currentVideoInfo.iframeSrc) {
-      vimeoUrl = currentVideoInfo.embedUrl || currentVideoInfo.iframeSrc;
     } else {
       showServerStatus("Cannot determine Vimeo video URL", "error");
       return;
+    }
+    
+    // Extract referrer origin from the embedding page (required for domain-whitelisted videos)
+    let referrer = "";
+    const pageUrl = currentVideoInfo.pageUrl || currentTab.url;
+    try {
+      referrer = new URL(pageUrl).origin;
+    } catch (e) {
+      referrer = pageUrl;
     }
     
     // For selected quality
@@ -293,7 +303,8 @@ document.addEventListener("DOMContentLoaded", () => {
           type: type,
           quality: quality,
           drive_folder: driveFolder,
-          cookies: cookiesString || undefined
+          cookies: cookiesString || undefined,
+          referrer: referrer || undefined
         })
       });
       
