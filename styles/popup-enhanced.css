@@ -492,3 +492,100 @@ body {
   color: var(--text-primary);
 }
 
+
+/* Server Download Section */
+.server-download-section {
+  margin-top: 20px;
+  padding: 16px;
+  background: var(--bg-darker);
+  border: 1px solid var(--border-dark);
+  border-radius: 8px;
+}
+
+.server-settings {
+  margin-bottom: 12px;
+}
+
+.server-setting-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.server-setting-row label {
+  flex: 0 0 100px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.server-input {
+  flex: 1;
+  padding: 8px 10px;
+  background: var(--bg-dark);
+  border: 1px solid var(--border-dark);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.server-input:focus {
+  outline: none;
+  border-color: var(--brand-accent);
+}
+
+.server-input::placeholder {
+  color: var(--text-muted);
+}
+
+.server-buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.server-download-btn {
+  width: 100%;
+  padding: 10px 16px;
+  font-size: 13px;
+  font-weight: 500;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.server-download-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.server-status {
+  margin-top: 12px;
+  padding: 10px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.server-status.hidden {
+  display: none;
+}
+
+.server-status.success {
+  background: rgba(76, 175, 80, 0.15);
+  border: 1px solid rgba(76, 175, 80, 0.3);
+  color: #81c784;
+}
+
+.server-status.error {
+  background: rgba(244, 67, 54, 0.15);
+  border: 1px solid rgba(244, 67, 54, 0.3);
+  color: #e57373;
+}
+
+.server-status.info {
+  background: rgba(33, 150, 243, 0.15);
+  border: 1px solid rgba(33, 150, 243, 0.3);
+  color: #64b5f6;
+}

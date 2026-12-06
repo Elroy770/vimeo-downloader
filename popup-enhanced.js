@@ -42,6 +42,13 @@ document.addEventListener("DOMContentLoaded", () => {
   const updateNoticeText = document.getElementById("updateNoticeText");
   const updateNoticeLink = document.getElementById("updateNoticeLink");
   const updateNoticeDismiss = document.getElementById("updateNoticeDismiss");
+  // Server download elements
+  const serverUrlInput = document.getElementById("serverUrlInput");
+  const driveFolderInput = document.getElementById("driveFolderInput");
+  const serverDownloadVideoBtn = document.getElementById("serverDownloadVideoBtn");
+  const serverDownloadAudioBtn = document.getElementById("serverDownloadAudioBtn");
+  const serverDownloadSubtitlesBtn = document.getElementById("serverDownloadSubtitlesBtn");
+  const serverStatus = document.getElementById("serverStatus");
   console.log("🔍 Cancel button element found:", cancelBtn);
 
   let currentVideoInfo = null;
@@ -56,6 +63,123 @@ document.addEventListener("DOMContentLoaded", () => {
   let hasActiveDownload = false;
 
   const UPDATE_DISMISSED_VERSION_KEY = "update:dismissedVersion";
+
+  // Server download functionality
+  const SERVER_URL_KEY = "serverUrl";
+  const DRIVE_FOLDER_KEY = "driveFolder";
+  let serverJobPollInterval = null;
+
+  async function loadServerSettings() {
+    const url = await getStorageValue(SERVER_URL_KEY);
+    const folder = await getStorageValue(DRIVE_FOLDER_KEY);
+    if (serverUrlInput && url) serverUrlInput.value = url;
+    if (driveFolderInput && folder) driveFolderInput.value = folder;
+  }
+
+  async function saveServerSettings() {
+    if (serverUrlInput) await setStorageValue(SERVER_URL_KEY, serverUrlInput.value.trim());
+    if (driveFolderInput) await setStorageValue(DRIVE_FOLDER_KEY, driveFolderInput.value.trim());
+  }
+
+  function showServerStatus(message, type = "info") {
+    if (!serverStatus) return;
+    serverStatus.textContent = message;
+    serverStatus.className = `server-status ${type}`;
+    serverStatus.classList.remove("hidden");
+  }
+
+  function hideServerStatus() {
+    if (!serverStatus) return;
+    serverStatus.classList.add("hidden");
+  }
+
+  async function handleServerDownload(type) {
+    const serverUrl = serverUrlInput?.value.trim();
+    const driveFolder = driveFolderInput?.value.trim();
+    
+    if (!serverUrl) {
+      showServerStatus("Please enter server URL", "error");
+      serverUrlInput?.focus();
+      return;
+    }
+    
+    if (!currentVideoInfo) {
+      showServerStatus("No video detected", "error");
+      return;
+    }
+    
+    // Get Vimeo URL from current tab
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const currentTab = tabs[0];
+    if (!currentTab?.url) {
+      showServerStatus("Cannot get current page URL", "error");
+      return;
+    }
+    
+    // Extract Vimeo URL - use the page URL or video info URL
+    let vimeoUrl = currentVideoInfo.videoUrl || currentTab.url;
+    
+    // For selected quality
+    let quality = "";
+    if (type === "video" && qualitySelect?.value) {
+      quality = qualitySelect.value;
+    }
+    
+    showServerStatus("Sending download request to server...", "info");
+    
+    try {
+      const response = await fetch(`${serverUrl}/download`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: vimeoUrl,
+          type: type,
+          quality: quality,
+          drive_folder: driveFolder
+        })
+      });
+      
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.error || `Server error: ${response.status}`);
+      }
+      
+      const data = await response.json();
+      const jobId = data.job_id;
+      
+      showServerStatus(`Job ${jobId} queued. Monitoring progress...`, "info");
+      
+      // Poll for job status
+      if (serverJobPollInterval) clearInterval(serverJobPollInterval);
+      
+      serverJobPollInterval = setInterval(async () => {
+        try {
+          const statusRes = await fetch(`${serverUrl}/jobs/${jobId}`);
+          if (!statusRes.ok) throw new Error("Job not found");
+          const job = await statusRes.json();
+          
+          if (job.status === "completed") {
+            showServerStatus(`✅ Completed! File: ${job.filename}`, "success");
+            clearInterval(serverJobPollInterval);
+            serverJobPollInterval = null;
+          } else if (job.status === "failed") {
+            showServerStatus(`❌ Failed: ${job.message}`, "error");
+            clearInterval(serverJobPollInterval);
+            serverJobPollInterval = null;
+          } else {
+            showServerStatus(`${job.status}: ${job.message} (${job.progress}%)`, "info");
+          }
+        } catch (e) {
+          showServerStatus(`Error checking status: ${e.message}`, "error");
+          clearInterval(serverJobPollInterval);
+          serverJobPollInterval = null;
+        }
+      }, 2000);
+      
+    } catch (err) {
+      showServerStatus(`Error: ${err.message}`, "error");
+    }
+  }
 
   function hideUpdateNotice() {
     if (!updateNotice) return;
@@ -220,6 +344,17 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     if (downloadSubtitlesBtn) {
       downloadSubtitlesBtn.disabled = baseDisabled || currentTextTracks.length === 0;
+    }
+    // Server download buttons - enabled when video is detected (no license check for server)
+    const serverDisabled = !currentVideoInfo;
+    if (serverDownloadVideoBtn) {
+      serverDownloadVideoBtn.disabled = serverDisabled;
+    }
+    if (serverDownloadAudioBtn) {
+      serverDownloadAudioBtn.disabled = serverDisabled || !canDownloadAudio(currentVideoInfo);
+    }
+    if (serverDownloadSubtitlesBtn) {
+      serverDownloadSubtitlesBtn.disabled = serverDisabled || currentTextTracks.length === 0;
     }
   }
 
@@ -851,6 +986,25 @@ document.addEventListener("DOMContentLoaded", () => {
   if (downloadSubtitlesBtn) {
     downloadSubtitlesBtn.addEventListener("click", handleDownloadSubtitles);
   }
+  // Server download buttons
+  if (serverDownloadVideoBtn) {
+    serverDownloadVideoBtn.addEventListener("click", () => handleServerDownload("video"));
+  }
+  if (serverDownloadAudioBtn) {
+    serverDownloadAudioBtn.addEventListener("click", () => handleServerDownload("audio"));
+  }
+  if (serverDownloadSubtitlesBtn) {
+    serverDownloadSubtitlesBtn.addEventListener("click", () => handleServerDownload("subtitles"));
+  }
+  // Server settings inputs - save on change
+  if (serverUrlInput) {
+    serverUrlInput.addEventListener("change", saveServerSettings);
+    serverUrlInput.addEventListener("blur", saveServerSettings);
+  }
+  if (driveFolderInput) {
+    driveFolderInput.addEventListener("change", saveServerSettings);
+    driveFolderInput.addEventListener("blur", saveServerSettings);
+  }
   qualitySelect.addEventListener("change", () => {
     updateDisplayedQuality();
   });
@@ -1258,6 +1412,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // Check activation status on load
   // If we were previously activated, avoid a blank popup while a fresh entitlement
   // check runs (network).
+  loadServerSettings(); // Load server settings on popup open
   try {
     chrome.storage.local.get(["isActivated"], (data) => {
       if (data && data.isActivated) {

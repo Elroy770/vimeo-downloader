@@ -138,6 +138,31 @@
           </div>
         </div>
 
+        <div id="serverDownloadSection" class="server-download-section">
+          <div class="server-settings">
+            <div class="server-setting-row">
+              <label for="serverUrlInput">Server URL:</label>
+              <input type="text" id="serverUrlInput" placeholder="http://your-server:18080" class="server-input">
+            </div>
+            <div class="server-setting-row">
+              <label for="driveFolderInput">Drive Folder:</label>
+              <input type="text" id="driveFolderInput" placeholder="ynr-lessons/PROJECT_NAME" class="server-input">
+            </div>
+          </div>
+          <div class="server-buttons">
+            <button id="serverDownloadVideoBtn" class="download-btn server-download-btn" disabled>
+              <span class="btn-text">⬆ Download to Server (Video)</span>
+            </button>
+            <button id="serverDownloadAudioBtn" class="download-btn secondary-download-btn server-download-btn" disabled>
+              <span class="btn-text">⬆ Download to Server (Audio)</span>
+            </button>
+            <button id="serverDownloadSubtitlesBtn" class="download-btn secondary-download-btn server-download-btn" disabled>
+              <span class="btn-text">⬆ Download to Server (Subtitles)</span>
+            </button>
+          </div>
+          <div id="serverStatus" class="server-status hidden"></div>
+        </div>
+
         <div id="progress" class="progress-container hidden">
           <div class="progress-bar">
             <div id="progressFill" class="progress-fill"></div>
