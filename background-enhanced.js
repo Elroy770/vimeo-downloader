@@ -145,6 +145,20 @@ function observeTrialEarlyRelease(registry) {
 import { set, get, remove } from "./indexed-db.js";
 import { DownloadTaskRegistry, ACTIVE_DOWNLOAD_ERROR, MISSING_ASSET_KEY_ERROR } from "./download-manager/download-task-registry.js";
 import { createServiceWorkerKeepAlive } from "./sw-keepalive.js";
+import {
+  sanitizeFileName,
+  sanitizeDownloadFilename,
+  inferExtensionFromMimeOrType,
+  isManifestLikeUrl,
+  isNonProgressiveFileEntry,
+  isValidMediaContentType,
+  looksLikeTextOrManifestBytes,
+  validateSubtitlePayload,
+  isOwnExtensionDownload,
+  resolveSuggestedFilename,
+  markSavePromptShown,
+  hasSavePromptBeenShown,
+} from "./download-save-helpers.js";
 
 // Ensure auth messages (auth/check, etc) are handled even if popup opens before any download starts.
 try {
@@ -1899,6 +1913,19 @@ function registerChromeDownloadPromise(chromeDownloadId, downloadId = null, abor
     }
 
     pendingChromeDownloads.set(idKey, entry);
+    try {
+      chrome.downloads.search({ id: chromeDownloadId }, (items) => {
+        const info = Array.isArray(items) ? items[0] : null;
+        if (!info || !pendingChromeDownloads.has(idKey)) return;
+        if (info.state === 'complete') {
+          entry.resolve(info);
+        } else if (info.state === 'interrupted') {
+          const err = String(info.error || '');
+          const cancelled = /USER_?CANCE(?:L|LL)ED/i.test(err) || /cancell?ed by user/i.test(err);
+          entry.reject(new Error(cancelled ? 'Download cancelled by user' : (err || 'Download interrupted')));
+        }
+      });
+    } catch (_) {}
   });
 }
 
@@ -3326,9 +3353,39 @@ async function fetchBinaryFromAnyVimeoFrame(targetUrl, opts = {}) {
         { action: 'fetchBinary', url: targetUrl },
         frame.frameId
       );
-      if (resp?.success && resp?.data) {
+      if (resp?.success && resp?.data && resp.data.byteLength > 0) {
         try { console.log(` Frame fetch (binary) using frame: ${frame.url} (score=${score}) for ${targetUrl}`); } catch (_) {}
         return resp.data;
+      }
+
+      const mainResult = await runInMainWorld(tab.id, frame.frameId, (url) => (async () => {
+        try {
+          const res = await fetch(url, { credentials: 'include' });
+          if (!res.ok) return { ok: false, status: res.status };
+          const contentType = res.headers?.get?.('content-type') || '';
+          const buf = await res.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let binary = '';
+          const chunkSize = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunkSize) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+          }
+          return { ok: true, base64: btoa(binary), contentType };
+        } catch (error) {
+          return { ok: false, error: String(error) };
+        }
+      })(), [targetUrl]);
+
+      if (mainResult?.ok && typeof mainResult.base64 === 'string' && mainResult.base64.length > 0) {
+        try {
+          const binary = atob(mainResult.base64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i += 1) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          try { console.log(` Frame fetch (binary) via MAIN world: ${frame.url} (score=${score}) for ${targetUrl}`); } catch (_) {}
+          return bytes.buffer;
+        } catch (_) {}
       }
     }
   } catch (_) {}
@@ -3914,6 +3971,196 @@ const parseM3U8 = (content) => {
   return result;
 };
 
+const __pendingSaveNamesByUrl = new Map();
+
+function buildPendingSaveKey(url) {
+  const raw = String(url || '');
+  if (!raw) return '';
+  if (/^data:/i.test(raw)) {
+    return `data:${raw.length}:${raw.slice(0, 256)}`;
+  }
+  return raw;
+}
+
+function registerPendingSaveName(url, fileName, ttlMs = 120000) {
+  if (!url || !fileName) return;
+  const now = Date.now();
+  for (const [k, entry] of __pendingSaveNamesByUrl.entries()) {
+    if (!entry || now - entry.createdAt > ttlMs) {
+      __pendingSaveNamesByUrl.delete(k);
+    }
+  }
+  const key = buildPendingSaveKey(url);
+  if (key) {
+    __pendingSaveNamesByUrl.set(key, { fileName: String(fileName), createdAt: now });
+  }
+}
+
+function consumePendingSaveName(url, finalUrl = null) {
+  for (const candidate of [finalUrl, url]) {
+    const key = buildPendingSaveKey(candidate);
+    if (!key) continue;
+    const entry = __pendingSaveNamesByUrl.get(key);
+    if (entry) {
+      __pendingSaveNamesByUrl.delete(key);
+      return entry.fileName;
+    }
+  }
+  return null;
+}
+
+async function probeDirectMediaUrl(url, abortSignal = null) {
+  if (!url || typeof url !== 'string') {
+    throw new Error('Missing download URL');
+  }
+  if (isManifestLikeUrl(url)) {
+    throw new Error('URL points to a stream manifest rather than a direct media file');
+  }
+
+  const probeController = new AbortController();
+  const timeout = setTimeout(() => {
+    try { probeController.abort('timeout'); } catch (_) {}
+  }, 15000);
+  const onParentAbort = () => {
+    try { probeController.abort('cancelled'); } catch (_) {}
+  };
+  if (abortSignal && typeof abortSignal.addEventListener === 'function') {
+    if (abortSignal.aborted) {
+      clearTimeout(timeout);
+      throw new Error('Download cancelled by user');
+    }
+    abortSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  let reader = null;
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+      headers: { Range: 'bytes=0-2047' },
+      signal: probeController.signal,
+    });
+
+    if (!response.ok || response.status === 416) {
+      throw new Error(`Direct media probe failed: HTTP ${response.status}`);
+    }
+
+    const finalUrl = response.url || url;
+    if (isManifestLikeUrl(finalUrl)) {
+      throw new Error('Direct download URL redirected to a stream manifest');
+    }
+
+    const contentType = response.headers?.get?.('content-type') || '';
+    if (!isValidMediaContentType(contentType)) {
+      throw new Error(`Unexpected non-media content-type: ${contentType}`);
+    }
+
+    let sampleBytes = new Uint8Array(0);
+    if (response.body && typeof response.body.getReader === 'function') {
+      reader = response.body.getReader();
+      const collected = [];
+      let totalRead = 0;
+      while (totalRead < 2048) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.length) {
+          const take = Math.min(value.length, 2048 - totalRead);
+          collected.push(value.subarray(0, take));
+          totalRead += take;
+          if (totalRead >= 2048) break;
+        }
+      }
+      sampleBytes = new Uint8Array(totalRead);
+      let pos = 0;
+      for (const chunk of collected) {
+        sampleBytes.set(chunk, pos);
+        pos += chunk.length;
+      }
+      try { await reader.cancel('probe complete'); } catch (_) {}
+      reader = null;
+    } else {
+      const buf = await response.arrayBuffer();
+      sampleBytes = new Uint8Array(buf.slice(0, 2048));
+    }
+
+    if (sampleBytes.length === 0) {
+      throw new Error('Direct media probe returned empty content');
+    }
+    if (looksLikeTextOrManifestBytes(sampleBytes, contentType)) {
+      throw new Error('Direct media URL returned text/HTML/manifest payload instead of media');
+    }
+
+    return { finalUrl, contentType };
+  } catch (err) {
+    if (abortSignal?.aborted || isUserCancelledError(err)) {
+      throw new Error('Download cancelled by user');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+    if (reader) {
+      try { reader.cancel('cleanup').catch(() => {}); } catch (_) {}
+    }
+    try { probeController.abort('probe-cleanup'); } catch (_) {}
+    if (abortSignal && typeof abortSignal.removeEventListener === 'function') {
+      try { abortSignal.removeEventListener('abort', onParentAbort); } catch (_) {}
+    }
+  }
+}
+
+async function awaitOffscreenChromeDownloadIfPresent(response, activeId, fileName, totalBytes = 0, options = {}) {
+  const chromeDownloadId = response?.chromeDownloadId ?? response?.results?.[0]?.chromeDownloadId ?? null;
+  if (chromeDownloadId == null) {
+    return false;
+  }
+
+  markSavePromptShown(options);
+  const key = String(activeId || chromeDownloadId);
+  const abortSignal = options?.abortSignal || null;
+  const boundUtils = createBoundUtils({ ...options, queueDownloadId: key }, { filename: fileName, downloadId: key });
+
+  try {
+    __downloadIdToName.set(key, fileName || 'Video');
+    __dmCurrentId = key;
+    __dmCurrentName = fileName || 'Video';
+  } catch (_) {}
+
+  if (activeId != null) {
+    chromeDownloadIdMap.set(key, chromeDownloadId);
+    try { downloadTaskRegistry.attachChromeDownload(key, chromeDownloadId); } catch (_) {}
+  }
+
+  boundUtils.sendProgressUpdate(95, 'Waiting for Save As...', '', {
+    downloadId: key,
+    filename: fileName,
+    downloaded: totalBytes || 0,
+    total: totalBytes || 0,
+    awaitingUserInteraction: true,
+  });
+  try {
+    boundUtils.sendProgressToContentScript(
+      fileName,
+      totalBytes || 0,
+      totalBytes || 0,
+      100,
+      'Waiting for Save As...',
+      { awaitingUserInteraction: true }
+    );
+  } catch (_) {}
+
+  try {
+    await registerChromeDownloadPromise(chromeDownloadId, key, abortSignal);
+  } finally {
+    try { __downloadsAwaitingUserInteraction.delete(key); } catch (_) {}
+    try { __downloadsAwaitingUserInteraction.delete(String(chromeDownloadId)); } catch (_) {}
+    if (activeId != null) {
+      chromeDownloadIdMap.delete(key);
+      try { downloadTaskRegistry.detachChromeDownload(chromeDownloadId); } catch (_) {}
+    }
+  }
+  return true;
+}
+
 // Browser-compatible download function
 async function downloadFile(url, fileName, options = {}) {
   console.log(` Starting direct download from: ${url}`);
@@ -3927,16 +4174,39 @@ async function downloadFile(url, fileName, options = {}) {
     const queueDownloadId = options?.queueDownloadId != null
       ? String(options.queueDownloadId)
       : forcedDownloadId;
-    const boundUtils = createBoundUtils({ ...options, queueDownloadId }, { filename: fileName, downloadId: queueDownloadId });
-    // First, try to download directly from the URL using Chrome's download API
-    // This is the most memory-efficient approach
+    const defaultExt = options?.downloadType === 'audio' ? '.m4a' : '.mp4';
+    const safeFileName = sanitizeDownloadFilename(fileName, defaultExt);
+    const boundUtils = createBoundUtils({ ...options, queueDownloadId }, { filename: safeFileName, downloadId: queueDownloadId });
+
+    if (hasSavePromptBeenShown(options)) {
+      throw new Error('Save dialog already shown for this download');
+    }
+
+    // Probe URL BEFORE opening Chrome's Save As dialog so 403/HTML/JSON/manifest responses
+    // never show a Save dialog, never save text files, and can fall back cleanly to HLS/DASH.
+    const probe = await probeDirectMediaUrl(url, abortSignal);
+    const targetUrl = probe.finalUrl || url;
+    const finalExt = inferExtensionFromMimeOrType({
+      mime: probe.contentType,
+      downloadType: options?.downloadType,
+      fallbackExt: defaultExt,
+    });
+    const resolvedFileName = /\.[a-z0-9]{2,5}$/i.test(safeFileName)
+      ? safeFileName
+      : sanitizeDownloadFilename(safeFileName, finalExt);
+
+    // First, try to download directly from the validated URL using Chrome's download API.
     const ALWAYS_USE_BLOB_FOR_DIRECT = false;
     if (!ALWAYS_USE_BLOB_FOR_DIRECT) try {
+      registerPendingSaveName(targetUrl, resolvedFileName);
+      if (forcedDownloadId) {
+        try { __downloadIdToName.set(forcedDownloadId, resolvedFileName); } catch (_) {}
+      }
       const downloadId = await new Promise((resolve, reject) => {
         chrome.downloads.download(
           {
-            url: url,
-            filename: fileName,
+            url: targetUrl,
+            filename: resolvedFileName,
             saveAs: true,
           },
           (downloadId) => {
@@ -3949,15 +4219,16 @@ async function downloadFile(url, fileName, options = {}) {
         );
       });
 
+      markSavePromptShown(options);
       console.log(
-        ` Direct download initiated for: ${fileName} (ID: ${downloadId})`
+        ` Direct download initiated for: ${resolvedFileName} (ID: ${downloadId})`
       );
 
       const dmKey = forcedDownloadId || String(downloadId);
       try {
-        __downloadIdToName.set(dmKey, fileName || 'Video');
+        __downloadIdToName.set(dmKey, resolvedFileName || 'Video');
         __dmCurrentId = dmKey;
-        __dmCurrentName = fileName || 'Video';
+        __dmCurrentName = resolvedFileName || 'Video';
         __downloadsAwaitingUserInteraction.add(dmKey);
       } catch {}
       if (forcedDownloadId) {
@@ -3990,7 +4261,7 @@ async function downloadFile(url, fileName, options = {}) {
           });
           rejectPendingChromeDownload(downloadId, new Error('Download cancelled by user'));
           try {
-            const name = __downloadIdToName.get(key) || fileName;
+            const name = __downloadIdToName.get(key) || resolvedFileName;
             __downloadsAwaitingUserInteraction.delete(key);
             boundUtils.sendProgressToContentScript(name || 'Video', 0, 0, 0, 'Cancelled', { awaitingUserInteraction: false });
           } catch {}
@@ -4037,7 +4308,7 @@ async function downloadFile(url, fileName, options = {}) {
               speed,
               {
                 downloadId: key,
-                filename: __downloadIdToName.get(key) || fileName,
+                filename: __downloadIdToName.get(key) || resolvedFileName,
                 downloaded: download.bytesReceived || 0,
                 total: download.totalBytes || 0,
                 awaitingUserInteraction,
@@ -4045,7 +4316,7 @@ async function downloadFile(url, fileName, options = {}) {
             );
             try {
               boundUtils.sendProgressToContentScript(
-                __downloadIdToName.get(key) || fileName,
+                __downloadIdToName.get(key) || resolvedFileName,
                 download.bytesReceived || 0,
                 download.totalBytes || 0,
                 Math.max(0, Math.min(100, percentage)),
@@ -4058,10 +4329,10 @@ async function downloadFile(url, fileName, options = {}) {
               if (download.state === "complete") {
                 clearInterval(progressInterval);
                 console.log(' Download completed.');
-                boundUtils.sendDownloadComplete(`Download completed: ${fileName}`);
+                boundUtils.sendDownloadComplete(`Download completed: ${resolvedFileName}`);
                 try {
                   boundUtils.sendProgressToContentScript(
-                    __downloadIdToName.get(key) || fileName,
+                    __downloadIdToName.get(key) || resolvedFileName,
                     download.totalBytes || 0,
                     download.totalBytes || 0,
                     100,
@@ -4079,7 +4350,7 @@ async function downloadFile(url, fileName, options = {}) {
                 const isUserCancel = /USER_?CANCE(?:L|LL)ED/i.test(err) || /cancell?ed by user/i.test(err);
                 console.log(` Download interrupted. Error=${err || 'unknown'}`);
                 try {
-                  const name = __downloadIdToName.get(key) || fileName;
+                  const name = __downloadIdToName.get(key) || resolvedFileName;
                   if (isUserCancel) {
                     boundUtils.sendProgressToContentScript(
                       name,
@@ -4120,30 +4391,44 @@ async function downloadFile(url, fileName, options = {}) {
       return;
     } catch (directDownloadError) {
       if (isUserCancelledError(directDownloadError)) {
+        markSavePromptShown(options);
         throw new Error('Download cancelled by user');
       }
+      if (hasSavePromptBeenShown(options)) {
+        // Never prompt the user a second time after they already answered a Save dialog.
+        throw directDownloadError;
+      }
       console.warn(
-        " Direct download failed, trying blob approach:",
+        " Direct download failed before prompting, trying blob approach:",
         directDownloadError
       );
     }
 
-    // Fallback: If direct download fails (e.g., CORS issues), use blob approach
-    // Use a generated id for the DM context in this path
+    // Fallback (only reachable if direct download never prompted): fetch and save as blob
     const fallbackDmKey = forcedDownloadId || `blob_${Date.now()}_${Math.random().toString(36).slice(2,8)}`;
-    try { __dmCurrentId = fallbackDmKey; __dmCurrentName = fileName || 'Video'; } catch {}
-    const fallbackUtils = createBoundUtils({ ...options, queueDownloadId: fallbackDmKey }, { filename: fileName, downloadId: fallbackDmKey });
+    try { __dmCurrentId = fallbackDmKey; __dmCurrentName = resolvedFileName || 'Video'; } catch {}
+    const fallbackUtils = createBoundUtils({ ...options, queueDownloadId: fallbackDmKey }, { filename: resolvedFileName, downloadId: fallbackDmKey });
     fallbackUtils.sendProgressUpdate(0, "Fetching video file...", "", {
       downloadId: fallbackDmKey,
       downloaded: 0,
       total: 0,
     });
 
-    const response = await fetch(url, abortSignal ? { signal: abortSignal } : {});
+    const response = await fetch(targetUrl, {
+      credentials: 'include',
+      ...(abortSignal ? { signal: abortSignal } : {}),
+    });
     if (!response.ok) {
       throw new Error(
         `Download failed: ${response.status} ${response.statusText}`
       );
+    }
+    if (isManifestLikeUrl(response.url || targetUrl)) {
+      throw new Error('Response redirected to a stream manifest instead of media');
+    }
+    const responseContentType = response.headers?.get?.('Content-Type') || '';
+    if (!isValidMediaContentType(responseContentType)) {
+      throw new Error(`Unexpected non-media content-type: ${responseContentType}`);
     }
 
     fallbackUtils.sendProgressUpdate(25, "Reading video data...", "", {
@@ -4161,6 +4446,7 @@ async function downloadFile(url, fileName, options = {}) {
         const contentLengthHeader = response.headers?.get?.('Content-Length');
         const totalBytesHint = contentLengthHeader ? Number(contentLengthHeader) : 0;
         let received = 0;
+        let validatedFirstChunk = false;
 
         const onAbort = () => {
           try { reader.cancel('Download cancelled by user'); } catch (_) {}
@@ -4178,6 +4464,13 @@ async function downloadFile(url, fileName, options = {}) {
           const { done, value } = await reader.read();
           if (done) break;
           if (value && value.length) {
+            if (!validatedFirstChunk) {
+              validatedFirstChunk = true;
+              if (looksLikeTextOrManifestBytes(value.subarray(0, 2048), responseContentType)) {
+                try { await reader.cancel('non-media payload'); } catch (_) {}
+                throw new Error('Fetched response is text/HTML/manifest instead of media');
+              }
+            }
             chunks.push(value);
             received += value.length;
             const pct = totalBytesHint > 0 ? Math.min(99, (received / totalBytesHint) * 100) : 25; // keep under 100 until finalized
@@ -4192,7 +4485,7 @@ async function downloadFile(url, fileName, options = {}) {
         }
 
         // Merge chunks into Blob
-        const contentType = response.headers?.get?.('Content-Type') || 'application/octet-stream';
+        const contentType = responseContentType || 'application/octet-stream';
         const merged = new Blob(chunks, { type: contentType });
         blob = merged;
         blobSize = merged.size || received;
@@ -4201,6 +4494,12 @@ async function downloadFile(url, fileName, options = {}) {
         if (abortSignal?.aborted) throw new Error('Download cancelled by user');
         blob = await response.blob();
         blobSize = blob.size || 0;
+        if (blobSize > 0) {
+          const head = new Uint8Array(await blob.slice(0, 2048).arrayBuffer());
+          if (looksLikeTextOrManifestBytes(head, responseContentType)) {
+            throw new Error('Fetched response is text/HTML/manifest instead of media');
+          }
+        }
       }
     } catch (streamErr) {
       // Normalize aborts to cancellation
@@ -4212,6 +4511,9 @@ async function downloadFile(url, fileName, options = {}) {
     }
     if (abortSignal?.aborted) {
       throw new Error('Download cancelled by user');
+    }
+    if (!blob || blobSize <= 0) {
+      throw new Error('Downloaded media file was empty');
     }
     console.log(` Blob size: ${(blobSize / 1024 / 1024).toFixed(2)} MB`);
 
@@ -4226,16 +4528,12 @@ async function downloadFile(url, fileName, options = {}) {
       }
     );
 
-    // For all files, use data URL approach (blob URLs not available in service workers)
-    if (blobSize > 100 * 1024 * 1024) {
-      console.warn(
-        " Large file detected:",
-        (blobSize / 1024 / 1024).toFixed(2),
-        "MB - processing may take time"
-      );
+    // Avoid turning huge videos into base64 data: URLs in the service worker.
+    if (blobSize > 32 * 1024 * 1024) {
+      throw new Error('Direct download could not start for large file');
     }
 
-    await saveBlobViaChromeDownloads(blob, fileName, options);
+    await saveBlobViaChromeDownloads(blob, resolvedFileName, options);
     return;
   } catch (error) {
     console.error(" Download failed:", error);
@@ -4256,11 +4554,23 @@ async function downloadFile(url, fileName, options = {}) {
 }
 
 async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
+    if (!(blob instanceof Blob) || blob.size <= 0) {
+      throw new Error("Cannot save empty file");
+    }
+    if (hasSavePromptBeenShown(options)) {
+      throw new Error("Save dialog already shown for this download");
+    }
+    const defaultExt = options?.downloadType === 'subtitles'
+      ? '.vtt'
+      : options?.downloadType === 'audio'
+        ? '.m4a'
+        : '.mp4';
+    const safeFileName = sanitizeDownloadFilename(fileName, defaultExt);
     const forcedDownloadId = options?.downloadId != null ? String(options.downloadId) : null;
     const abortSignal = options?.abortSignal || null;
     const blobSize = blob?.size || 0;
     const fallbackDmKey = forcedDownloadId || `blob_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const fallbackUtils = createBoundUtils({ ...options, queueDownloadId: fallbackDmKey }, { filename: fileName, downloadId: fallbackDmKey });
+    const fallbackUtils = createBoundUtils({ ...options, queueDownloadId: fallbackDmKey }, { filename: safeFileName, downloadId: fallbackDmKey });
 
     fallbackUtils.sendProgressUpdate(75, "Converting file for download...", "", {
       downloadId: fallbackDmKey,
@@ -4283,22 +4593,28 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
       downloaded: blobSize,
       total: blobSize,
     });
+    registerPendingSaveName(dataUrl, safeFileName);
+    if (forcedDownloadId) {
+      try { __downloadIdToName.set(forcedDownloadId, safeFileName); } catch (_) {}
+    }
     const dataDownloadId = await new Promise((resolve, reject) => {
       chrome.downloads.download({
         url: dataUrl,
-        filename: fileName,
+        filename: safeFileName,
         saveAs: true,
       }, (downloadId) => {
         if (chrome.runtime.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
+        } else if (downloadId == null) {
+          reject(new Error("Download failed to start"));
         } else {
           resolve(downloadId);
         }
       });
     });
 
-    console.log(` Download initiated for: ${fileName} (ID: ${dataDownloadId})`);
-    fallbackUtils.sendDownloadComplete(`Download started: ${fileName}`);
+    markSavePromptShown(options);
+    console.log(` Download initiated for: ${safeFileName} (ID: ${dataDownloadId})`);
 
     const dataKey = forcedDownloadId || String(dataDownloadId);
     try {
@@ -4308,7 +4624,7 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
         __downloadsAwaitingUserInteraction.delete(String(__dmCurrentId));
       }
       __dmCurrentId = dataKey;
-      __dmCurrentName = fileName || 'Video';
+      __dmCurrentName = safeFileName || 'Video';
       __downloadIdToName.set(dataKey, __dmCurrentName);
       __downloadsAwaitingUserInteraction.add(dataKey);
     } catch (_) {}
@@ -4317,7 +4633,7 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
       try { downloadTaskRegistry.attachChromeDownload(dataKey, dataDownloadId); } catch (_) {}
     }
 
-    const dataBoundUtils = createBoundUtils({ ...options, queueDownloadId: dataKey }, { filename: fileName, downloadId: dataKey });
+    const dataBoundUtils = createBoundUtils({ ...options, queueDownloadId: dataKey }, { filename: safeFileName, downloadId: dataKey });
     dataBoundUtils.sendProgressUpdate(90, "Awaiting Save As confirmation...", "", {
       downloadId: dataKey,
       downloaded: blobSize,
@@ -4327,7 +4643,7 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
 
     try {
       dataBoundUtils.sendProgressToContentScript(
-        __dmCurrentName || fileName,
+        __dmCurrentName || safeFileName,
         blobSize || 0,
         blobSize || 0,
         100,
@@ -4339,7 +4655,7 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
     const dataInterval = setInterval(() => {
       if (__dmCancelledIds.has(dataKey) || abortSignal?.aborted) {
         clearInterval(dataInterval);
-        console.log(` Data download cancelled: ${fileName}`);
+        console.log(` Data download cancelled: ${safeFileName}`);
         chrome.downloads.cancel(dataDownloadId, () => {
           if (chrome.runtime.lastError) {
             console.log(` Could not cancel data download ${dataDownloadId}: ${chrome.runtime.lastError.message}`);
@@ -4351,7 +4667,7 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
         try { __downloadsAwaitingUserInteraction.delete(dataKey); } catch {}
         try {
           dataBoundUtils.sendProgressToContentScript(
-            __downloadIdToName.get(dataKey) || fileName,
+            __downloadIdToName.get(dataKey) || safeFileName,
             0,
             0,
             0,
@@ -4385,7 +4701,7 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
           '',
           {
             downloadId: dataKey,
-            filename: __downloadIdToName.get(dataKey) || fileName,
+            filename: __downloadIdToName.get(dataKey) || safeFileName,
             downloaded: received,
             total: totalBytes,
             awaitingUserInteraction: awaiting,
@@ -4394,7 +4710,7 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
 
         try {
           dataBoundUtils.sendProgressToContentScript(
-            __downloadIdToName.get(dataKey) || fileName,
+            __downloadIdToName.get(dataKey) || safeFileName,
             received,
             totalBytes,
             percentage,
@@ -4406,7 +4722,7 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
         if (!awaiting) {
           if (info.state === 'complete') {
             clearInterval(dataInterval);
-            console.log(` Data download completed: ${fileName}`);
+            console.log(` Data download completed: ${safeFileName}`);
             try {
               dataBoundUtils.sendProgressUpdate(
                 100,
@@ -4414,21 +4730,21 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
                 '',
                 {
                   downloadId: dataKey,
-                  filename: __downloadIdToName.get(dataKey) || fileName,
+                  filename: __downloadIdToName.get(dataKey) || safeFileName,
                   downloaded: totalBytes,
                   total: totalBytes,
                   awaitingUserInteraction: false,
                 }
               );
               dataBoundUtils.sendProgressToContentScript(
-                __downloadIdToName.get(dataKey) || fileName,
+                __downloadIdToName.get(dataKey) || safeFileName,
                 totalBytes,
                 totalBytes,
                 100,
                 'Completed',
                 { awaitingUserInteraction: false }
               );
-              dataBoundUtils.sendDownloadComplete(`Download completed: ${fileName}`);
+              dataBoundUtils.sendDownloadComplete(`Download completed: ${safeFileName}`);
             } catch (_) {}
             if (forcedDownloadId) {
               chromeDownloadIdMap.delete(dataKey);
@@ -4438,11 +4754,11 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
             clearInterval(dataInterval);
             const err = (info.error || '').toString();
             const isUserCancel = /USER_?CANCE(?:L|LL)ED/i.test(err) || /cancell?ed by user/i.test(err);
-            console.log(` Data download interrupted: ${fileName} Error=${err || 'unknown'}`);
+            console.log(` Data download interrupted: ${safeFileName} Error=${err || 'unknown'}`);
             try {
               if (isUserCancel) {
                 dataBoundUtils.sendProgressToContentScript(
-                  __downloadIdToName.get(dataKey) || fileName,
+                  __downloadIdToName.get(dataKey) || safeFileName,
                   received,
                   totalBytes,
                   percentage,
@@ -4452,7 +4768,7 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
                 dataBoundUtils.sendDownloadCancelled('Cancelled by user');
               } else {
                 dataBoundUtils.sendProgressToContentScript(
-                  __downloadIdToName.get(dataKey) || fileName,
+                  __downloadIdToName.get(dataKey) || safeFileName,
                   received,
                   totalBytes,
                   percentage,
@@ -4931,6 +5247,13 @@ async function downloadHLSSeparateAVSegments(
       }
 
       console.log(" Download initiated by offscreen document");
+      await awaitOffscreenChromeDownloadIfPresent(
+        response,
+        hlsDownloadId,
+        fileName,
+        totalDuration || 0,
+        options
+      );
 
       console.log(` HLS download ${hlsDownloadId} completed successfully.`);
 
@@ -5460,6 +5783,13 @@ async function downloadHLSSegments(segments, fileName, totalDuration = null, opt
       }
 
       console.log(" Download initiated by offscreen document");
+      await awaitOffscreenChromeDownloadIfPresent(
+        response,
+        hlsDownloadId,
+        fileName,
+        totalDuration || 0,
+        options
+      );
 
       console.log(` HLS download ${hlsDownloadId} completed successfully.`);
 
@@ -7801,6 +8131,10 @@ async function downloadVimeoVideo(
           console.log(" Download cancelled - stopping fallback attempts");
           throw error;
         }
+        if (hasSavePromptBeenShown(approachOptions)) {
+          console.log(" Save dialog already shown - stopping fallback attempts");
+          throw error;
+        }
         if (isVimeoDrmError(error)) {
           console.warn(" DRM-protected video - stopping fallback attempts:", error.detail || error.message);
           throw error;
@@ -7889,16 +8223,16 @@ async function downloadFromAPI(videoInfo, selectedQualityIndex = null, options =
   // Prioritize files array with user-selected quality over download array
   if (videoInfo.files && videoInfo.files.length > 0) {
     let selectedFile = null;
+    const progressiveFiles = videoInfo.files.filter((f) => !isNonProgressiveFileEntry(f));
 
     if (options?.downloadType === 'audio') {
-      const filesWithUrls = videoInfo.files.filter((f) => f && (f.link || f.url));
-      const sortedSmallest = [...filesWithUrls].sort(
+      const sortedSmallest = [...progressiveFiles].sort(
         (a, b) => (parseTrackMetric(a?.height) || 99999) - (parseTrackMetric(b?.height) || 99999)
       );
       selectedFile = sortedSmallest[0] || null;
       const selectedLink = selectedFile && (selectedFile.link || selectedFile.url);
       if (selectedFile && selectedLink) {
-        const audioFileName = sanitizeFileName(videoInfo.title || "Audio") + ".m4a";
+        const audioFileName = sanitizeFileName(videoInfo.title || "Audio", "untitled_audio") + ".m4a";
         await downloadProgressiveAudioOnly(selectedLink, audioFileName, options);
         return;
       }
@@ -7908,7 +8242,7 @@ async function downloadFromAPI(videoInfo, selectedQualityIndex = null, options =
     if (
       normalizedSelectedQualityIndex !== null &&
       videoInfo.files[normalizedSelectedQualityIndex] &&
-      (videoInfo.files[normalizedSelectedQualityIndex].link || videoInfo.files[normalizedSelectedQualityIndex].url)
+      !isNonProgressiveFileEntry(videoInfo.files[normalizedSelectedQualityIndex])
     ) {
       selectedFile = videoInfo.files[normalizedSelectedQualityIndex];
       console.log(
@@ -7916,9 +8250,9 @@ async function downloadFromAPI(videoInfo, selectedQualityIndex = null, options =
           selectedFile.rendition || "Unknown"
         } (${selectedFile.width}x${selectedFile.height})`
       );
-    } else {
+    } else if (progressiveFiles.length > 0) {
       // Find the best quality file as fallback
-      selectedFile = videoInfo.files.reduce((best, file) => {
+      selectedFile = progressiveFiles.reduce((best, file) => {
         return (file.width || 0) > (best.width || 0) ? file : best;
       });
       console.log(
@@ -7940,17 +8274,20 @@ async function downloadFromAPI(videoInfo, selectedQualityIndex = null, options =
 
   // Fallback to download array if files array didn't work
   if (videoInfo.download && videoInfo.download.length > 0) {
-    const downloadUrl = videoInfo.download[0].link;
-    if (options?.downloadType === 'audio') {
-      const audioFileName = sanitizeFileName(videoInfo.title || "Audio") + ".m4a";
-      await downloadProgressiveAudioOnly(downloadUrl, audioFileName, options);
+    const downloadEntry = videoInfo.download.find((d) => d && d.link && !isManifestLikeUrl(d.link));
+    const downloadUrl = downloadEntry?.link || null;
+    if (downloadUrl) {
+      if (options?.downloadType === 'audio') {
+        const audioFileName = sanitizeFileName(videoInfo.title || "Audio", "untitled_audio") + ".m4a";
+        await downloadProgressiveAudioOnly(downloadUrl, audioFileName, options);
+        return;
+      }
+      const fileName = sanitizeFileName(videoInfo.title) + ".mp4";
+
+      console.log(` Fallback: Downloading from API URL: ${downloadUrl}`);
+      await downloadFile(downloadUrl, fileName, options);
       return;
     }
-    const fileName = sanitizeFileName(videoInfo.title) + ".mp4";
-
-    console.log(` Fallback: Downloading from API URL: ${downloadUrl}`);
-    await downloadFile(downloadUrl, fileName, options);
-    return;
   }
 
   // Fallback to HLS if no progressive downloads available
@@ -7995,13 +8332,16 @@ async function downloadFromContentScript(
   console.log(` Using filename: ${fileName}`);
 
   // Try progressive download first (direct MP4 URLs) — skipped first when audio-only prefers adaptive audio
-  if (!isAudioOnly && videoInfo.progressiveUrls && videoInfo.progressiveUrls.length > 0) {
+  const usableProgressiveUrls = Array.isArray(videoInfo.progressiveUrls)
+    ? videoInfo.progressiveUrls.filter((u) => !isNonProgressiveFileEntry(u))
+    : [];
+  if (!isAudioOnly && usableProgressiveUrls.length > 0) {
     console.log(
-      ` Found ${videoInfo.progressiveUrls.length} progressive download URLs`
+      ` Found ${usableProgressiveUrls.length} progressive download URLs`
     );
 
     // Sort by quality (highest first)
-    const sortedUrls = [...videoInfo.progressiveUrls].sort((a, b) => {
+    const sortedUrls = [...usableProgressiveUrls].sort((a, b) => {
       const heightA = parseInt(a.height) || 0;
       const heightB = parseInt(b.height) || 0;
       return heightB - heightA;
@@ -8011,14 +8351,15 @@ async function downloadFromContentScript(
     console.log(" DEBUG sortedUrls:", sortedUrls);
     console.log(" DEBUG selectedQualityIndex:", normalizedSelectedQualityIndex);
 
-    const selectedFromOriginalOrder =
+    const indexedCandidate =
       normalizedSelectedQualityIndex !== null &&
-      videoInfo.progressiveUrls[normalizedSelectedQualityIndex]
+      videoInfo.progressiveUrls[normalizedSelectedQualityIndex] &&
+      !isNonProgressiveFileEntry(videoInfo.progressiveUrls[normalizedSelectedQualityIndex])
         ? videoInfo.progressiveUrls[normalizedSelectedQualityIndex]
         : null;
 
     // Use explicit user index against the original list first, then fall back to highest.
-    const selectedUrl = selectedFromOriginalOrder || sortedUrls[0];
+    const selectedUrl = indexedCandidate || sortedUrls[0];
 
     console.log(" DEBUG selectedUrl:", selectedUrl);
 
@@ -8045,8 +8386,8 @@ async function downloadFromContentScript(
         msg.includes('download cancelled') ||
         msg.includes('download canceled')
       );
-      if (isUserCancel) {
-        // Bubble up cancellations so the outer controller stops trying fallbacks
+      if (isUserCancel || hasSavePromptBeenShown(options)) {
+        // Bubble up cancellations and already-prompted failures so fallbacks never prompt twice.
         throw error;
       }
       console.warn(` Progressive download failed: ${error.message}`);
@@ -8080,6 +8421,9 @@ async function downloadFromContentScript(
       );
       return;
     } catch (error) {
+      if (isUserCancelledError(error) || hasSavePromptBeenShown(options)) {
+        throw error;
+      }
       console.warn(
         ` Playlist JSON download failed, continuing to HLS fallback: ${error?.message || error}`
       );
@@ -8317,8 +8661,10 @@ async function downloadFromContentScript(
     assertVimeoConfigNotDrmOnly(config, 'config');
     const isAudioOnly = options?.downloadType === 'audio';
     // Look for progressive download URLs (skipped first when audio-only prefers adaptive audio)
-    const progressive = config.request?.files?.progressive;
-    if (!isAudioOnly && progressive && progressive.length > 0) {
+    const progressive = Array.isArray(config.request?.files?.progressive)
+      ? config.request.files.progressive.filter((f) => !isNonProgressiveFileEntry(f))
+      : [];
+    if (!isAudioOnly && progressive.length > 0) {
       let selectedQuality = null;
 
       // Try to match the selected quality with known file metadata.
@@ -8404,6 +8750,9 @@ async function downloadFromContentScript(
         );
         return;
       } catch (error) {
+        if (isUserCancelledError(error) || hasSavePromptBeenShown(options)) {
+          throw error;
+        }
         console.warn(
           ` Config playlist JSON download failed, continuing to HLS fallback: ${error?.message || error}`
         );
@@ -8580,8 +8929,11 @@ async function downloadFromVideoElement(videoInfo, options = {}) {
   console.log(" Attempting download from video element");
 
   if (videoInfo.url && videoInfo.method === "video_element") {
+    if (isManifestLikeUrl(videoInfo.url)) {
+      throw new Error("Video element URL is a blob or stream manifest, not a direct media file");
+    }
     if (options?.downloadType === "audio") {
-      const audioFileName = sanitizeFileName(videoInfo.title || "Audio") + ".m4a";
+      const audioFileName = sanitizeFileName(videoInfo.title || "Audio", "untitled_audio") + ".m4a";
       await downloadProgressiveAudioOnly(videoInfo.url, audioFileName, options);
       return;
     }
@@ -10195,13 +10547,21 @@ async function downloadProgressiveAudioOnly(url, fileName, options = {}) {
 
     let arrayBuffer = null;
     try {
-      const resp = await fetch(url, abortSignal ? { signal: abortSignal } : {});
+      const resp = await fetch(url, {
+        credentials: 'include',
+        ...(abortSignal ? { signal: abortSignal } : {}),
+      });
       if (resp && resp.ok) {
+        const respCt = resp.headers?.get?.("Content-Type") || "";
+        if (!isValidMediaContentType(respCt) || isManifestLikeUrl(resp.url || url)) {
+          throw new Error(`Unexpected non-media response for audio extraction (${respCt || resp.url})`);
+        }
         if (resp.body && typeof resp.body.getReader === "function") {
           const reader = resp.body.getReader();
           const chunks = [];
           const contentLength = Number(resp.headers?.get?.("Content-Length")) || 0;
           let received = 0;
+          let validatedFirstChunk = false;
           const onAbort = () => { try { reader.cancel("Download cancelled by user"); } catch (_) {} };
           if (abortSignal) abortSignal.addEventListener("abort", onAbort, { once: true });
           while (true) {
@@ -10211,6 +10571,13 @@ async function downloadProgressiveAudioOnly(url, fileName, options = {}) {
             const { done, value } = await reader.read();
             if (done) break;
             if (value && value.length) {
+              if (!validatedFirstChunk) {
+                validatedFirstChunk = true;
+                if (looksLikeTextOrManifestBytes(value.subarray(0, 2048), respCt)) {
+                  try { await reader.cancel("non-media payload"); } catch (_) {}
+                  throw new Error("Source audio response returned text/HTML/manifest instead of media");
+                }
+              }
               chunks.push(value);
               received += value.length;
               const pct = contentLength > 0 ? Math.min(80, (received / contentLength) * 80) : 35;
@@ -10223,7 +10590,11 @@ async function downloadProgressiveAudioOnly(url, fileName, options = {}) {
           }
           arrayBuffer = await new Blob(chunks).arrayBuffer();
         } else {
-          arrayBuffer = await resp.arrayBuffer();
+          const candidateBuf = await resp.arrayBuffer();
+          if (looksLikeTextOrManifestBytes(new Uint8Array(candidateBuf.slice(0, 2048)), respCt)) {
+            throw new Error("Source audio response returned text/HTML/manifest instead of media");
+          }
+          arrayBuffer = candidateBuf;
         }
       }
     } catch (fetchErr) {
@@ -10240,6 +10611,9 @@ async function downloadProgressiveAudioOnly(url, fileName, options = {}) {
         targetTabId: options?.targetTabId || options?.embedInfo?.tabId || null,
       });
       if (frameBuf && frameBuf.byteLength) {
+        if (looksLikeTextOrManifestBytes(new Uint8Array(frameBuf.slice(0, 2048)), "")) {
+          throw new Error("Frame-fetched audio response returned text/HTML/manifest instead of media");
+        }
         arrayBuffer = frameBuf;
       }
     }
@@ -10323,6 +10697,14 @@ async function downloadProgressiveAudioOnly(url, fileName, options = {}) {
       throw new Error("Audio download failed to initiate");
     }
 
+    await awaitOffscreenChromeDownloadIfPresent(
+      response,
+      audioDownloadId,
+      fileName,
+      arrayBuffer.byteLength,
+      options
+    );
+
     boundUtils.sendProgressUpdate(100, "Completed", "", {
       downloadId: audioDownloadId,
       filename: fileName,
@@ -10348,7 +10730,11 @@ async function downloadSubtitlesTrack(videoInfo, selectedSubtitleTrack = null, o
           ...(abortSignal ? { signal: abortSignal } : {}),
         });
         if (resp && resp.ok) {
-          return await resp.text();
+          const ct = resp.headers?.get?.("content-type") || "";
+          const text = await resp.text();
+          if (validateSubtitlePayload(text, ct)) {
+            return text;
+          }
         }
       } catch (err) {
         if (isUserCancelledError(err) || abortSignal?.aborted) {
@@ -10364,7 +10750,10 @@ async function downloadSubtitlesTrack(videoInfo, selectedSubtitleTrack = null, o
       targetTabId: options?.targetTabId || options?.embedInfo?.tabId || null,
     });
     if (buf && buf.byteLength) {
-      return new TextDecoder("utf-8").decode(buf);
+      const text = new TextDecoder("utf-8").decode(buf);
+      if (validateSubtitlePayload(text, "")) {
+        return text;
+      }
     }
     return null;
   };
@@ -10439,10 +10828,15 @@ async function downloadSubtitlesTrack(videoInfo, selectedSubtitleTrack = null, o
     subtitleContent = mergedParts.join("\n\n") + "\n";
   }
 
-  const baseTitle = sanitizeFileName(videoInfo?.title || "Subtitles");
-  const langTag = sanitizeFileName(chosenTrack.lang || chosenTrack.label || "");
+  const baseTitle = sanitizeFileName(videoInfo?.title || "Subtitles", "subtitles");
+  const langTagRaw = String(chosenTrack.lang || chosenTrack.label || "").trim();
+  const langTag = langTagRaw ? sanitizeFileName(langTagRaw, "") : "";
+  const safeLangTag = langTag && langTag !== "untitled_video" ? langTag : "";
   const ext = /\.srt(?:$|[?#])/i.test(trackUrl) ? ".srt" : ".vtt";
-  const fileName = `${baseTitle}${langTag ? `_${langTag}` : ""}${ext}`;
+  const fileName = sanitizeDownloadFilename(
+    `${baseTitle}${safeLangTag ? `_${safeLangTag}` : ""}${ext}`,
+    ext
+  );
 
   try {
     if (options?.downloadId != null) {
@@ -10450,17 +10844,9 @@ async function downloadSubtitlesTrack(videoInfo, selectedSubtitleTrack = null, o
     }
   } catch (_) {}
 
-  const blob = new Blob([subtitleContent], { type: "text/vtt;charset=utf-8" });
-  await saveBlobViaChromeDownloads(blob, fileName, options);
-}
-
-// Sanitize filename
-function sanitizeFileName(title) {
-  if (!title) return "Untitled_Video";
-  return title
-    .replace(/[^a-z0-9\s\-_]/gi, "")
-    .replace(/\s+/g, "_")
-    .toLowerCase();
+  const mimeType = ext === ".srt" ? "application/x-subrip;charset=utf-8" : "text/vtt;charset=utf-8";
+  const blob = new Blob([subtitleContent], { type: mimeType });
+  await saveBlobViaChromeDownloads(blob, fileName, { ...options, downloadType: "subtitles" });
 }
 
 // Listen for download changes to prevent service worker suspension
@@ -10475,58 +10861,50 @@ try {
     chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
       try {
         // Only touch downloads initiated by this extension (background or offscreen)
-        const isFromThisExtension = (downloadItem.byExtensionId && downloadItem.byExtensionId === chrome.runtime.id)
-          || /^chrome-extension:\/\//i.test(String(downloadItem.finalUrl || downloadItem.url || ''));
-
-        if (!isFromThisExtension) {
+        if (!isOwnExtensionDownload(downloadItem, chrome.runtime.id)) {
           // Leave unrelated downloads alone
           suggest();
           return;
         }
 
-        // Best effort: map Chrome download id -> our internal id
-        let desiredName = null;
+        const pendingName = consumePendingSaveName(downloadItem.url, downloadItem.finalUrl);
+
+        let registryName = null;
+        let registryTitle = null;
+        let registryDownloadType = null;
         try {
           const extId = (typeof downloadTaskRegistry?.getDownloadIdForChromeId === 'function')
             ? downloadTaskRegistry.getDownloadIdForChromeId(downloadItem.id)
             : null;
           if (extId) {
-            desiredName = __downloadIdToName.get(String(extId)) || null;
-            if (!desiredName) {
-              // Fallback to any known title on the registry entry
-              const entry = downloadTaskRegistry.get(String(extId));
-              const fallbackTitle = entry?.videoInfo?.videoInfo?.title || entry?.videoInfo?.title;
-              if (fallbackTitle) {
-                const dlType = entry?.videoInfo?.downloadType;
-                const fallbackExt = dlType === 'audio' ? '.m4a' : (dlType === 'subtitles' ? '.vtt' : '.mp4');
-                desiredName = sanitizeFileName(fallbackTitle) + fallbackExt;
-              }
-            }
+            registryName = __downloadIdToName.get(String(extId)) || null;
+            const entry = downloadTaskRegistry.get(String(extId));
+            registryTitle = entry?.videoInfo?.videoInfo?.title || entry?.videoInfo?.title || null;
+            registryDownloadType = entry?.videoInfo?.downloadType || null;
           }
         } catch (_) {}
 
-        // If we don't have a registry mapping (e.g., offscreen blob anchor),
-        // fall back to the last offscreen-provided filename for a brief window.
-        if (!desiredName) {
-          const now = Date.now();
-          if (__lastOffscreenSuggestedName && (now - __lastOffscreenSuggestedAt) < (5 * 60 * 1000)) {
-            desiredName = __lastOffscreenSuggestedName;
-          }
+        const now = Date.now();
+        const offscreenHint =
+          __lastOffscreenSuggestedName && (now - __lastOffscreenSuggestedAt) < (5 * 60 * 1000)
+            ? __lastOffscreenSuggestedName
+            : null;
+
+        const { filename, usedOffscreenHint } = resolveSuggestedFilename({
+          downloadItem,
+          registryName,
+          registryTitle,
+          registryDownloadType,
+          pendingName,
+          offscreenSuggestedName: offscreenHint,
+        });
+
+        if (usedOffscreenHint) {
+          __lastOffscreenSuggestedName = null;
+          __lastOffscreenSuggestedAt = 0;
         }
 
-        // Last resort: accept current suggestion
-        desiredName = desiredName || downloadItem.filename || 'video.mp4';
-
-        // Ensure safe filename
-        try {
-          // If we already have an extension, keep it; else default to .mp4
-          const hasExt = /\.[a-z0-9]{2,5}$/i.test(desiredName);
-          const base = hasExt ? desiredName.replace(/\.[a-z0-9]{2,5}$/i, '') : desiredName;
-          const clean = sanitizeFileName(base);
-          desiredName = clean + (hasExt ? desiredName.match(/\.[a-z0-9]{2,5}$/i)[0] : '.mp4');
-        } catch (_) {}
-
-        suggest({ filename: desiredName, conflictAction: 'uniquify' });
+        suggest({ filename, conflictAction: 'uniquify' });
       } catch (_) {
         try { suggest(); } catch {}
       }
@@ -12383,29 +12761,83 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   // Offscreen asks us to save a blob URL it owns, always showing the native Save dialog.
   if (request?.type === "FASTSTREAM_SAVE_AS") {
-    if (sender?.id !== chrome.runtime.id || typeof request.url !== "string" || !/^blob:chrome-extension:\/\//i.test(request.url)) {
-      sendResponse({ success: false, error: "Invalid save request" });
+    const expectedBlobPrefix = `blob:chrome-extension://${chrome.runtime.id}/`.toLowerCase();
+    if (
+      sender?.id !== chrome.runtime.id ||
+      typeof request.url !== "string" ||
+      !request.url.toLowerCase().startsWith(expectedBlobPrefix)
+    ) {
+      sendResponse({ success: false, error: "Invalid save request", fallback: false });
       return;
     }
-    const fileName = typeof request.fileName === "string" && request.fileName.trim() ? request.fileName.trim() : undefined;
-    if (fileName) {
-      __lastOffscreenSuggestedName = fileName;
-      __lastOffscreenSuggestedAt = Date.now();
+
+    let activeDownloadId = null;
+    try {
+      const reqInfo = request.requestId ? offscreenRequestsByRequestId.get(request.requestId) : null;
+      const aliases = reqInfo ? Array.from(reqInfo.aliases || []) : [];
+      activeDownloadId =
+        aliases.find((alias) => downloadTaskRegistry.get(String(alias))) ||
+        aliases[0] ||
+        (__lastActiveMergeId != null ? String(__lastActiveMergeId) : null);
+    } catch (_) {}
+
+    const registryEntry = activeDownloadId ? downloadTaskRegistry.get(String(activeDownloadId)) : null;
+    const defaultExt = inferExtensionFromMimeOrType({
+      downloadType: registryEntry?.videoInfo?.downloadType,
+      fallbackExt: /\.m4a$/i.test(String(request.fileName || ""))
+        ? ".m4a"
+        : /\.webm$/i.test(String(request.fileName || ""))
+          ? ".webm"
+          : ".mp4",
+    });
+    const safeName = sanitizeDownloadFilename(request.fileName, defaultExt);
+
+    // Keep offscreen alive generously while Finder Save As is open and Chrome reads the blob.
+    const HOLD_MS = 15 * 60 * 1000;
+    offscreenPreventCloseUntil = Math.max(offscreenPreventCloseUntil || 0, Date.now() + HOLD_MS);
+    resetOffscreenIdleTimer();
+
+    __lastOffscreenSuggestedName = safeName;
+    __lastOffscreenSuggestedAt = Date.now();
+    registerPendingSaveName(request.url, safeName);
+    if (activeDownloadId) {
+      try { __downloadIdToName.set(String(activeDownloadId), safeName); } catch (_) {}
     }
+
     const startSaveAs = (name, allowRetry) => {
       chrome.downloads.download({ url: request.url, filename: name, saveAs: true }, (chromeDownloadId) => {
         const errorMessage = chrome.runtime.lastError?.message || (chromeDownloadId == null ? "Download failed" : null);
         if (!errorMessage) {
+          try {
+            __activeChromeDownloads.add(Number(chromeDownloadId));
+            __downloadsAwaitingUserInteraction.add(String(chromeDownloadId));
+            if (activeDownloadId) {
+              __downloadsAwaitingUserInteraction.add(String(activeDownloadId));
+              chromeDownloadIdMap.set(String(activeDownloadId), chromeDownloadId);
+              downloadTaskRegistry.attachChromeDownload(String(activeDownloadId), chromeDownloadId);
+              const ctx = getContextById(String(activeDownloadId));
+              if (ctx) ctx._savePromptShown = true;
+            }
+          } catch (_) {}
           sendResponse({ success: true, chromeDownloadId });
-        } else if (allowRetry && name && /filename/i.test(errorMessage)) {
-          startSaveAs(undefined, false);
+        } else if (allowRetry && /filename/i.test(errorMessage)) {
+          const fallbackAsciiName = `${defaultExt === '.m4a' ? 'audio' : 'video'}${defaultExt}`;
+          registerPendingSaveName(request.url, fallbackAsciiName);
+          startSaveAs(fallbackAsciiName, false);
         } else {
           // A user-cancelled dialog must not trigger the offscreen fallback (second prompt).
-          sendResponse({ success: false, error: errorMessage, fallback: !/cancel/i.test(errorMessage) });
+          const cancelled = isUserCancelledError(errorMessage);
+          if (cancelled && activeDownloadId) {
+            try {
+              const ctx = getContextById(String(activeDownloadId));
+              if (ctx) ctx._savePromptShown = true;
+            } catch (_) {}
+          }
+          sendResponse({ success: false, error: errorMessage, cancelled, fallback: !cancelled });
         }
       });
     };
-    startSaveAs(fileName, true);
+    startSaveAs(safeName, true);
     return true;
   }
 
@@ -13226,9 +13658,10 @@ function handleRequest(request, sender, sendResponse) {
         }
         case "DOWNLOAD_COMPLETE_NOTIFICATION": {
           // Offscreen has clicked the <a download> anchor. Ensure the in-page Download Manager
-          // reaches 100% and then auto-cleans up.
+          // reaches 100% and then auto-cleans up (unless we're already awaiting a tracked Chrome download).
           const effectiveId = request?.downloadId != null ? String(request.downloadId) : (__lastActiveMergeId != null ? String(__lastActiveMergeId) : null);
           if (!effectiveId) break;
+          if (chromeDownloadIdMap.has(effectiveId)) break;
 
           const finalName =
             __downloadIdToName.get(effectiveId) ||

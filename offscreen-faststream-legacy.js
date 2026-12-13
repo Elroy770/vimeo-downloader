@@ -13,6 +13,10 @@ import {
   get as idbGet,
   remove as idbRemove,
 } from "./indexed-db.js";
+import {
+  sanitizeDownloadFilename,
+  shouldFallbackOffscreenSave,
+} from "./download-save-helpers.js";
 
 console.log("🚀 FastStream Offscreen script starting...");
 
@@ -237,46 +241,74 @@ const clickDownloadAnchor = (blobUrl, fileName) => {
   document.body.removeChild(a);
 };
 
-const downloadBlob = async (blob, fileName, notificationName = fileName) => {
+const downloadBlob = async (blob, fileName, notificationName = fileName, options = {}) => {
+  if (!(blob instanceof Blob) || blob.size <= 0) {
+    throw new Error("Generated media file is empty");
+  }
+  const defaultExt = /\.m4a$/i.test(String(fileName || ""))
+    ? ".m4a"
+    : /\.webm$/i.test(String(fileName || ""))
+      ? ".webm"
+      : ".mp4";
+  const safeFileName = sanitizeDownloadFilename(fileName, defaultExt);
   const blobUrl = URL.createObjectURL(blob);
   // Notify background that a Save As dialog is about to show so it can keep the offscreen alive
   try {
     chrome.runtime
-      .sendMessage({ type: "FASTSTREAM_DOWNLOAD_WILL_PROMPT", fileName })
+      .sendMessage({ type: "FASTSTREAM_DOWNLOAD_WILL_PROMPT", fileName: safeFileName })
       .catch(() => {});
   } catch (_) {}
   // Offscreen documents can't use chrome.downloads, so ask the background to open the
-  // native Save dialog (Finder on macOS). Fall back to an <a download> click.
-  let useAnchorFallback = true;
+  // native Save dialog (Finder on macOS). Only fall back to <a download> when the background
+  // failed before prompting (never after user cancel or an ambiguous channel close).
+  let saveResponse = null;
+  let sendError = null;
   try {
-    const res = await chrome.runtime.sendMessage({
+    saveResponse = await chrome.runtime.sendMessage({
       type: "FASTSTREAM_SAVE_AS",
       url: blobUrl,
-      fileName,
+      fileName: safeFileName,
+      requestId: options?.requestId || null,
     });
-    useAnchorFallback = !res?.success && res?.fallback !== false;
-  } catch (_) {}
-  if (useAnchorFallback) clickDownloadAnchor(blobUrl, fileName);
-  // Inform background the user clicked; extend the hold window if implemented
-  try {
-    chrome.runtime
-      .sendMessage({ type: "FASTSTREAM_DOWNLOAD_CLICKED", fileName })
-      .catch(() => {});
-  } catch (_) {}
+  } catch (err) {
+    sendError = err;
+  }
+  const usedAnchorFallback = shouldFallbackOffscreenSave(saveResponse, sendError);
+  if (usedAnchorFallback) {
+    clickDownloadAnchor(blobUrl, safeFileName);
+  }
+  if (saveResponse?.success || usedAnchorFallback) {
+    // Inform background the user clicked; extend the hold window if implemented
+    try {
+      chrome.runtime
+        .sendMessage({ type: "FASTSTREAM_DOWNLOAD_CLICKED", fileName: safeFileName })
+        .catch(() => {});
+    } catch (_) {}
+  }
   // Do not revoke too early — allow the user to complete Save As and the browser to read the data.
   // Give a generous grace period (5 minutes); background will typically close offscreen after idle.
   setTimeout(() => {
     try { URL.revokeObjectURL(blobUrl); } catch (_) {}
   }, 5 * 60 * 1000);
 
-  try {
-    chrome.runtime
-      .sendMessage({
-        type: "DOWNLOAD_COMPLETE_NOTIFICATION",
-        fileName: notificationName,
-      })
-      .catch(() => {});
-  } catch (error) {}
+  // When background returned a chromeDownloadId, it tracks the download to real completion/cancellation.
+  if (usedAnchorFallback && !saveResponse?.cancelled) {
+    try {
+      chrome.runtime
+        .sendMessage({
+          type: "DOWNLOAD_COMPLETE_NOTIFICATION",
+          fileName: notificationName || safeFileName,
+        })
+        .catch(() => {});
+    } catch (error) {}
+  }
+
+  return {
+    success: Boolean(saveResponse?.success || usedAnchorFallback),
+    chromeDownloadId: saveResponse?.chromeDownloadId ?? null,
+    cancelled: Boolean(saveResponse?.cancelled),
+    fileName: safeFileName,
+  };
 };
 
 // Load modules dynamically
@@ -1355,20 +1387,22 @@ async function processSegmentsWithFastStream(
     if (outputBlob.videoBlob || outputBlob.audioBlob) {
       const baseFileName = fileName.replace(/\.(webm|mkv|avi|ts|mp4)$/i, "");
       let totalSize = 0;
+      let firstSaveResult = null;
 
       if (outputBlob.videoBlob && outputBlob.videoBlob instanceof Blob) {
         const videoFileName = `${baseFileName}_video.mp4`;
-        downloadBlob(outputBlob.videoBlob, videoFileName);
+        firstSaveResult = await downloadBlob(outputBlob.videoBlob, videoFileName, videoFileName, { requestId: options?.requestId });
         totalSize += outputBlob.videoBlob.size;
         debugLog(`🔍 Downloaded video file: ${videoFileName}`);
       }
 
-      if (outputBlob.audioBlob && outputBlob.audioBlob instanceof Blob) {
+      if (outputBlob.audioBlob && outputBlob.audioBlob instanceof Blob && !firstSaveResult?.cancelled) {
         const audioExtension = outputBlob.audioBlob.type.includes("webm")
           ? "webm"
           : "mp4";
         const audioFileName = `${baseFileName}_audio.${audioExtension}`;
-        downloadBlob(outputBlob.audioBlob, audioFileName);
+        const audioSaveResult = await downloadBlob(outputBlob.audioBlob, audioFileName, audioFileName, { requestId: options?.requestId });
+        if (!firstSaveResult) firstSaveResult = audioSaveResult;
         totalSize += outputBlob.audioBlob.size;
         debugLog(`🔍 Downloaded audio file: ${audioFileName}`);
       }
@@ -1376,18 +1410,22 @@ async function processSegmentsWithFastStream(
       return {
         fileName: `${baseFileName}_video.mp4 + ${baseFileName}_audio.mp4`,
         size: totalSize,
-        success: true,
+        success: Boolean(firstSaveResult?.success),
+        chromeDownloadId: firstSaveResult?.chromeDownloadId ?? null,
+        cancelled: Boolean(firstSaveResult?.cancelled),
       };
     } else {
-      downloadBlob(outputBlob, outputFileName);
+      const saveResult = await downloadBlob(outputBlob, outputFileName, outputFileName, { requestId: options?.requestId });
       debugLog(`🔍 ✅ Download initiated for ${outputFileName}`);
 
       converter.destroy();
 
       return {
-        fileName: outputFileName,
+        fileName: saveResult.fileName || outputFileName,
         size: outputBlob.size,
-        success: true,
+        success: Boolean(saveResult?.success),
+        chromeDownloadId: saveResult?.chromeDownloadId ?? null,
+        cancelled: Boolean(saveResult?.cancelled),
       };
     }
   } catch (error) {
@@ -1439,20 +1477,22 @@ async function processAVSegmentsWithFastStream(
 
       if (result.videoBlob || result.audioBlob) {
         debugLog("🔍 DASH A/V: Downloading separate video and audio files");
+        let firstSaveResult = null;
 
         if (result.videoBlob && result.videoBlob instanceof Blob) {
           const videoFileName = `${baseFileName}_video.mp4`;
           debugLog(`🔍 DASH A/V: Creating video download URL for ${result.videoBlob.size} bytes...`);
-          downloadBlob(result.videoBlob, videoFileName);
+          firstSaveResult = await downloadBlob(result.videoBlob, videoFileName, videoFileName, { requestId: options?.requestId });
           totalSize += result.videoBlob.size;
           debugLog(`🔍 DASH A/V: Downloaded video file: ${videoFileName}`);
         }
 
-        if (result.audioBlob && result.audioBlob instanceof Blob) {
+        if (result.audioBlob && result.audioBlob instanceof Blob && !firstSaveResult?.cancelled) {
           const audioExtension = result.audioBlob.type.includes("webm") ? "webm" : "mp4";
           const audioFileName = `${baseFileName}_audio.${audioExtension}`;
           debugLog(`🔍 DASH A/V: Creating audio download URL for ${result.audioBlob.size} bytes (${result.audioBlob.type})...`);
-          downloadBlob(result.audioBlob, audioFileName);
+          const audioSaveResult = await downloadBlob(result.audioBlob, audioFileName, audioFileName, { requestId: options?.requestId });
+          if (!firstSaveResult) firstSaveResult = audioSaveResult;
           totalSize += result.audioBlob.size;
           debugLog(`🔍 DASH A/V: Downloaded audio file: ${audioFileName}`);
         }
@@ -1460,16 +1500,21 @@ async function processAVSegmentsWithFastStream(
         return {
           fileName: `${baseFileName}_video.mp4 + ${baseFileName}_audio.mp4`,
           size: totalSize,
-          success: true,
+          success: Boolean(firstSaveResult?.success),
+          chromeDownloadId: firstSaveResult?.chromeDownloadId ?? null,
+          cancelled: Boolean(firstSaveResult?.cancelled),
         };
       } else {
-        const outputFileName = baseFileName + ".webm";
-        downloadBlob(result, outputFileName);
+        const dashExt = result.type?.includes("webm") ? ".webm" : ".mp4";
+        const dashOutputFileName = baseFileName + dashExt;
+        const saveResult = await downloadBlob(result, dashOutputFileName, dashOutputFileName, { requestId: options?.requestId });
 
         return {
-          fileName: outputFileName,
+          fileName: saveResult.fileName || dashOutputFileName,
           size: result.size,
-          success: true,
+          success: Boolean(saveResult?.success),
+          chromeDownloadId: saveResult?.chromeDownloadId ?? null,
+          cancelled: Boolean(saveResult?.cancelled),
         };
       }
     }
@@ -1502,9 +1547,15 @@ async function processAVSegmentsWithFastStream(
           try {
             const muxed = await muxDashStreamsWithMediaBunny(videoBlob, audioBlob);
             if (muxed && muxed.size > 0) {
-              downloadBlob(muxed, outputFileName);
+              const saveResult = await downloadBlob(muxed, outputFileName, outputFileName, { requestId: options?.requestId });
               debugLog(`🔍 ✅ MediaBunny OPFS mux download initiated for ${outputFileName}`);
-              return { fileName: outputFileName, size: muxed.size, success: true };
+              return {
+                fileName: saveResult.fileName || outputFileName,
+                size: muxed.size,
+                success: Boolean(saveResult?.success),
+                chromeDownloadId: saveResult?.chromeDownloadId ?? null,
+                cancelled: Boolean(saveResult?.cancelled),
+              };
             }
             debugLog('❌ Mux returned empty output, will retry after audio rewrap');
           } catch (e) {
@@ -1531,9 +1582,15 @@ async function processAVSegmentsWithFastStream(
             try {
               const remux = await muxDashStreamsWithMediaBunny(videoBlob, convertedAudioBlob);
               if (remux && remux.size > 0) {
-                downloadBlob(remux, outputFileName);
+                const saveResult = await downloadBlob(remux, outputFileName, outputFileName, { requestId: options?.requestId });
                 debugLog(`🔍 ✅ Re-mux after audio convert initiated for ${outputFileName}`);
-                return { fileName: outputFileName, size: remux.size, success: true };
+                return {
+                  fileName: saveResult.fileName || outputFileName,
+                  size: remux.size,
+                  success: Boolean(saveResult?.success),
+                  chromeDownloadId: saveResult?.chromeDownloadId ?? null,
+                  cancelled: Boolean(saveResult?.cancelled),
+                };
               }
               debugLog('❌ Re-mux produced no output; falling back to separate A/V');
             } catch (remuxErr) {
@@ -1546,9 +1603,15 @@ async function processAVSegmentsWithFastStream(
           throw new Error("Unable to mux separate audio/video fMP4 streams into a single MP4");
         } else {
           // No audio present; deliver video as-is
-          downloadBlob(videoBlob, outputFileName);
+          const saveResult = await downloadBlob(videoBlob, outputFileName, outputFileName, { requestId: options?.requestId });
           debugLog(`🔍 ✅ Video-only fMP4 download initiated for ${outputFileName}`);
-          return { fileName: outputFileName, size: videoBlob.size, success: true };
+          return {
+            fileName: saveResult.fileName || outputFileName,
+            size: videoBlob.size,
+            success: Boolean(saveResult?.success),
+            chromeDownloadId: saveResult?.chromeDownloadId ?? null,
+            cancelled: Boolean(saveResult?.cancelled),
+          };
         }
       } catch (error) {
         debugLog(`🔍 fMP4 A/V path failed: ${error.message}`);
@@ -1695,15 +1758,17 @@ async function processAVSegmentsWithFastStream(
     debugLog("🔍 ✅ A/V FastStream conversion completed");
     debugLog(`🔍 Output file size: ${(outputBlob.size / 1024 / 1024).toFixed(2)} MB`);
 
-    downloadBlob(outputBlob, outputFileName);
+    const saveResult = await downloadBlob(outputBlob, outputFileName, outputFileName, { requestId: options?.requestId });
     debugLog(`🔍 ✅ Download initiated for ${outputFileName}`);
 
     hls2mp4.destroy();
 
     return {
-      fileName: outputFileName,
+      fileName: saveResult.fileName || outputFileName,
       size: outputBlob.size,
-      success: true,
+      success: Boolean(saveResult?.success),
+      chromeDownloadId: saveResult?.chromeDownloadId ?? null,
+      cancelled: Boolean(saveResult?.cancelled),
     };
   } catch (error) {
     debugLog(`🔍 A/V Processing failed: ${error.message}`);
@@ -1815,9 +1880,15 @@ async function processAudioOnlySegments(
     await conv.execute();
     const outBlob = await ofAudio.handle.getFile();
     if (outBlob && outBlob.size > 0) {
-      downloadBlob(outBlob, outputFileName);
+      const saveResult = await downloadBlob(outBlob, outputFileName, outputFileName, { requestId: options?.requestId });
       debugLog(`🔍 ✅ Audio-only M4A download initiated for ${outputFileName} (${(outBlob.size / 1024 / 1024).toFixed(2)} MB)`);
-      return { fileName: outputFileName, size: outBlob.size, success: true };
+      return {
+        fileName: saveResult.fileName || outputFileName,
+        size: outBlob.size,
+        success: Boolean(saveResult?.success),
+        chromeDownloadId: saveResult?.chromeDownloadId ?? null,
+        cancelled: Boolean(saveResult?.cancelled),
+      };
     }
   } catch (err) {
     if (String(err?.message || "").includes("NO_AUDIO_TRACK")) {
@@ -1830,9 +1901,15 @@ async function processAudioOnlySegments(
   }
 
   // Fallback for pure audio fMP4/TS when MediaBunny rewrap fails
-  downloadBlob(mp4InputBlob, outputFileName);
+  const saveResult = await downloadBlob(mp4InputBlob, outputFileName, outputFileName, { requestId: options?.requestId });
   debugLog(`🔍 ✅ Audio-only fallback M4A download initiated for ${outputFileName}`);
-  return { fileName: outputFileName, size: mp4InputBlob.size, success: true };
+  return {
+    fileName: saveResult.fileName || outputFileName,
+    size: mp4InputBlob.size,
+    success: Boolean(saveResult?.success),
+    chromeDownloadId: saveResult?.chromeDownloadId ?? null,
+    cancelled: Boolean(saveResult?.cancelled),
+  };
 }
 
 // HLS segments merge using FastStream
@@ -1878,6 +1955,7 @@ async function mergeSegmentsWithFastStream(request) {
           sourceUrl: sourceUrl,
           manifestContent: manifestContent,
           isSingleMediaFile: !!isSingleMediaFile,
+          requestId: requestId,
         })
       : await processSegmentsWithFastStream(
           segments,
@@ -1888,8 +1966,22 @@ async function mergeSegmentsWithFastStream(request) {
             streamFormat: streamFormat,
             sourceUrl: sourceUrl,
             manifestContent: manifestContent,
+            requestId: requestId,
           }
         );
+
+    if (result?.cancelled) {
+      chrome.runtime
+        .sendMessage({
+          type: "MERGE_SEGMENTS_RESPONSE",
+          success: false,
+          cancelled: true,
+          requestId: requestId,
+          error: { message: "Download cancelled by user" },
+        })
+        .catch(() => {});
+      return;
+    }
 
     debugLog("🔍 ✅ FastStream merge completed successfully");
 
@@ -1899,7 +1991,8 @@ async function mergeSegmentsWithFastStream(request) {
           type: "MERGE_SEGMENTS_RESPONSE",
           success: true,
           requestId: requestId,
-          downloadInitiated: true,
+          downloadInitiated: Boolean(result?.success),
+          chromeDownloadId: result?.chromeDownloadId ?? null,
           splitIntoMultipleParts: false,
           totalParts: 1,
           successfulParts: 1,
@@ -1980,8 +2073,22 @@ async function mergeSeparateAVSegmentsWithFastStream(request) {
         streamFormat: streamFormat,
         sourceUrl: sourceUrl,
         manifestContent: manifestContent,
+        requestId: requestId,
       }
     );
+
+    if (result?.cancelled) {
+      chrome.runtime
+        .sendMessage({
+          type: "MERGE_SEGMENTS_RESPONSE",
+          success: false,
+          cancelled: true,
+          requestId: requestId,
+          error: { message: "Download cancelled by user" },
+        })
+        .catch(() => {});
+      return;
+    }
 
     debugLog("🔍 ✅ FastStream A/V merge completed successfully");
 
@@ -1991,7 +2098,8 @@ async function mergeSeparateAVSegmentsWithFastStream(request) {
           type: "MERGE_SEGMENTS_RESPONSE",
           success: true,
           requestId: requestId,
-          downloadInitiated: true,
+          downloadInitiated: Boolean(result?.success),
+          chromeDownloadId: result?.chromeDownloadId ?? null,
           splitIntoMultipleParts: false,
           totalParts: 1,
           successfulParts: 1,
