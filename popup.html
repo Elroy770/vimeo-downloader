@@ -45,12 +45,46 @@
           <div class="selection-header">
             <span class="selection-icon">&#x1F3AC;</span>
             <span class="selection-text"
-              >Multiple videos found - Choose which one to download:</span
+              >Multiple videos found — click one for quality options or check multiple to download:</span
+            >
+          </div>
+          <div id="videoSelectionToolbar" class="video-selection-toolbar">
+            <label class="select-all-label" for="selectAllVideosCheckbox">
+              <input
+                type="checkbox"
+                id="selectAllVideosCheckbox"
+                class="select-all-checkbox"
+              />
+              <span>Select all</span>
+            </label>
+            <span id="selectedVideosCount" class="selected-videos-count"
+              >0 selected</span
             >
           </div>
           <div id="videoList" class="video-list">
             <!-- Video selection items will be populated here -->
           </div>
+          <div id="batchProgress" class="batch-progress hidden">
+            <div id="batchProgressText" class="batch-progress-text"></div>
+            <div class="batch-progress-bar">
+              <div
+                id="batchProgressFill"
+                class="batch-progress-fill"
+                style="width: 0%"
+              ></div>
+            </div>
+          </div>
+          <button
+            id="downloadSelectedBtn"
+            class="download-btn batch-download-btn"
+            type="button"
+            disabled
+          >
+            <span id="downloadSelectedBtnText" class="btn-text"
+              >Download selected (0)</span
+            >
+            <span class="btn-icon">&darr;</span>
+          </button>
         </div>
 
         <div id="passwordSection" class="password-section hidden">
@@ -67,6 +101,9 @@
         </div>
 
         <div id="inlineActions" class="inline-actions" style="margin: 8px 0 12px 0; display: flex; gap: 8px;">
+          <button id="backToVideoListBtn" class="back-to-list-btn hidden" type="button" title="Back to detected videos list">
+            &larr; Back to videos
+          </button>
           <button id="getPlaylistBtn" class="refresh-btn hidden" title="Force playlist detection" style="padding: 4px 8px; font-size: 12px; border: 1px solid #ccc; border-radius: 4px; background: #f5f5f5; cursor: pointer;">
             &#x1F4DC; Get Playlist
           </button>
