@@ -13,7 +13,6 @@ import {
   get as idbGet,
   remove as idbRemove,
 } from "./indexed-db.js";
-import "./save-folder.js";
 
 console.log("🚀 FastStream Offscreen script starting...");
 
@@ -238,39 +237,7 @@ const clickDownloadAnchor = (blobUrl, fileName) => {
   document.body.removeChild(a);
 };
 
-const notifyDownloadComplete = (notificationName) => {
-  try {
-    chrome.runtime
-      .sendMessage({
-        type: "DOWNLOAD_COMPLETE_NOTIFICATION",
-        fileName: notificationName,
-      })
-      .catch(() => {});
-  } catch (_) {}
-};
-
-// Saves into the folder picked in the popup. Returns false when no usable folder is set.
-const saveBlobToChosenFolder = async (blob, fileName) => {
-  let dir = null;
-  try {
-    dir = await globalThis.VDSaveFolder?.getWritableHandle();
-  } catch (_) {}
-  if (!dir) return false;
-  try {
-    const savedName = await globalThis.VDSaveFolder.writeToFolder(dir, fileName, blob);
-    debugLog(`✅ Saved ${savedName} to folder "${dir.name}"`);
-    return true;
-  } catch (error) {
-    debugLog(`❌ Failed to save to folder "${dir.name}": ${error?.message || error}`, "error");
-    return false;
-  }
-};
-
 const downloadBlob = async (blob, fileName, notificationName = fileName) => {
-  if (await saveBlobToChosenFolder(blob, fileName)) {
-    notifyDownloadComplete(notificationName);
-    return;
-  }
   const blobUrl = URL.createObjectURL(blob);
   // Notify background that a Save As dialog is about to show so it can keep the offscreen alive
   try {
@@ -302,56 +269,15 @@ const downloadBlob = async (blob, fileName, notificationName = fileName) => {
     try { URL.revokeObjectURL(blobUrl); } catch (_) {}
   }, 5 * 60 * 1000);
 
-  notifyDownloadComplete(notificationName);
-};
-
-// Save jobs started by the background (direct URLs and Blobs handed over via IndexedDB).
-const __saveFolderJobs = new Map();
-
-async function handleSaveToFolderJob({ jobId, url, transferKey, fileName }) {
-  const controller = new AbortController();
-  __saveFolderJobs.set(jobId, controller);
-  let lastProgressAt = 0;
-  const onProgress = (received, total) => {
-    const now = Date.now();
-    if (now - lastProgressAt < 400 && !(total && received >= total)) return;
-    lastProgressAt = now;
-    try {
-      chrome.runtime
-        .sendMessage({ type: "SAVE_TO_FOLDER_PROGRESS", jobId, received, total })
-        .catch(() => {});
-    } catch (_) {}
-  };
   try {
-    const dir = await globalThis.VDSaveFolder?.getWritableHandle();
-    if (!dir) {
-      if (transferKey) await globalThis.VDSaveFolder?.deleteTransfer(transferKey);
-      return { success: false, code: "NO_FOLDER_ACCESS" };
-    }
-    let source;
-    let total = 0;
-    if (transferKey) {
-      source = await globalThis.VDSaveFolder.takeTransfer(transferKey);
-      if (!source) return { success: false, code: "NO_FOLDER_ACCESS", error: "File data was not found" };
-    } else {
-      const response = await fetch(url, { credentials: "include", signal: controller.signal });
-      if (!response.ok) throw new Error(`Download failed: ${response.status} ${response.statusText}`);
-      total = Number(response.headers.get("Content-Length")) || 0;
-      source = response.body || (await response.blob());
-    }
-    const savedName = await globalThis.VDSaveFolder.writeToFolder(dir, fileName, source, {
-      onProgress,
-      signal: controller.signal,
-      total,
-    });
-    return { success: true, fileName: savedName, folderName: dir.name };
-  } catch (error) {
-    if (controller.signal.aborted) return { success: false, cancelled: true, error: "Download cancelled by user" };
-    return { success: false, error: error?.message || String(error) };
-  } finally {
-    __saveFolderJobs.delete(jobId);
-  }
-}
+    chrome.runtime
+      .sendMessage({
+        type: "DOWNLOAD_COMPLETE_NOTIFICATION",
+        fileName: notificationName,
+      })
+      .catch(() => {});
+  } catch (error) {}
+};
 
 // Load modules dynamically
 async function loadModules() {
@@ -2118,12 +2044,6 @@ async function initialize() {
         console.log("Received PING, sending PONG");
         sendResponse({ type: "PONG", testId: request.testId });
         return true;
-      case "SAVE_TO_FOLDER":
-        handleSaveToFolderJob(request).then(sendResponse);
-        return true;
-      case "SAVE_TO_FOLDER_CANCEL":
-        try { __saveFolderJobs.get(request.jobId)?.abort(); } catch (_) {}
-        break;
     }
 
     return false;
