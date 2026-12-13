@@ -12600,6 +12600,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     "cancelDownload",
     "checkDownloadStatus",
     "getAuthStatus",
+    "openChooseFolderWindow",
+    "getSaveFolderStatus",
   ]);
 
   // Actions that should be blocked unless the user is entitled OR has trial remaining.
@@ -12771,6 +12773,36 @@ function handleRequest(request, sender, sendResponse) {
       } catch {}
       try { sendResponse && sendResponse({ success: true }); } catch {}
       break;
+    case "openChooseFolderWindow": {
+      // Content scripts can't open extension windows; the folder must be picked in an extension page.
+      chrome.windows.create({
+        url: chrome.runtime.getURL("choose-folder.html"),
+        type: "popup",
+        width: 460,
+        height: 280,
+      })
+        .then(() => sendResponse?.({ success: true }))
+        .catch((error) => sendResponse?.({ success: false, error: error?.message || String(error) }));
+      return true;
+    }
+    case "getSaveFolderStatus": {
+      // writable: true/false when known, null when the permission can't be checked from here.
+      (async () => {
+        let folderName = null;
+        try { folderName = await globalThis.VDSaveFolder?.getFolderName(); } catch (_) {}
+        let writable = null;
+        if (folderName) {
+          try {
+            const handle = await globalThis.VDSaveFolder.getHandle();
+            if (handle && typeof handle.queryPermission === "function") {
+              writable = (await handle.queryPermission({ mode: "readwrite" })) === "granted";
+            }
+          } catch (_) {}
+        }
+        sendResponse?.({ success: true, folderName, writable });
+      })();
+      return true;
+    }
     case "downloadVideo": {
       console.log(" Processing downloadVideo request");
       // Ask top page and any Vimeo frames to open the Download Manager panel (non-blocking)

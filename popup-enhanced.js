@@ -197,21 +197,12 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch {}
   }
 
-  function canDownloadAudio(videoInfo) {
-    if (!videoInfo) return false;
-    if (videoInfo.hasAudio === false) return false;
-    if (videoInfo.hasAudio === true) return true;
-    return Boolean(
-      videoInfo.hlsUrl ||
-        videoInfo.dashUrl ||
-        videoInfo.playlistJsonUrl ||
-        (Array.isArray(videoInfo.playlistQualities) && videoInfo.playlistQualities.length > 0) ||
-        (Array.isArray(videoInfo.progressiveUrls) && videoInfo.progressiveUrls.length > 0) ||
-        (Array.isArray(videoInfo.files) && videoInfo.files.length > 0) ||
-        (Array.isArray(videoInfo.download) && videoInfo.download.length > 0) ||
-        videoInfo.config?.request?.files
-    );
-  }
+  const {
+    canDownloadAudio,
+    getSubtitleTracks,
+    getDefaultSubtitleIndex,
+    formatSubtitleTrackLabel,
+  } = globalThis.VDDownloadOptions;
 
   function updateDownloadActionAvailability() {
     try { downloadBtn.classList.remove("hidden"); } catch {}
@@ -600,9 +591,7 @@ document.addEventListener("DOMContentLoaded", () => {
       downloadAudioBtn.classList.toggle("hidden", !showAudio);
     }
 
-    currentTextTracks = Array.isArray(videoInfo?.textTracks)
-      ? videoInfo.textTracks.filter((track) => track && track.url)
-      : [];
+    currentTextTracks = getSubtitleTracks(videoInfo);
 
     if (subtitleSelect) {
       subtitleSelect.innerHTML = "";
@@ -628,19 +617,13 @@ document.addEventListener("DOMContentLoaded", () => {
           btnTextEl.textContent = label ? `Download Subtitles (${label})` : "Download Subtitles";
         }
       } else {
-        let defaultIndex = 0;
         currentTextTracks.forEach((track, idx) => {
           const option = document.createElement("option");
           option.value = String(idx);
-          const kindSuffix = track.kind === "captions" ? " (CC)" : "";
-          const langSuffix =
-            track.lang && track.label && !track.label.toLowerCase().includes(track.lang.toLowerCase())
-              ? ` [${track.lang}]`
-              : "";
-          option.textContent = `${track.label || track.lang || `Track ${idx + 1}`}${langSuffix}${kindSuffix}`;
+          option.textContent = formatSubtitleTrackLabel(track, idx);
           subtitleSelect?.appendChild(option);
-          if (track.isDefault) defaultIndex = idx;
         });
+        const defaultIndex = getDefaultSubtitleIndex(currentTextTracks);
         if (subtitleSelect) subtitleSelect.value = String(defaultIndex);
         subtitleSelectRow?.classList.remove("hidden");
         subtitleSection.classList.remove("hidden");

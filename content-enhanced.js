@@ -722,6 +722,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     let __vimeoEnforceTimer = null;
 
     function removeOverlayButtons(root = document) {
+      try { closeMenu(); } catch {}
       try { root.querySelectorAll(`[id^='${BTN_ID}']`).forEach((el) => { try { el.remove(); } catch {} }); } catch {}
     }
     function readActivationState(triggerScan = false) {
@@ -761,22 +762,335 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       return Array.from(results);
     }
 
-    function createButton() {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.id = BTN_ID + '-' + Math.random().toString(36).slice(2, 7);
-      btn.textContent = 'Download';
-      btn.title = 'Download this video';
-      btn.style.cssText = [
-        'position:absolute','top:10px','right:10px','z-index:2147483647','padding:6px 10px','font-size:12px','font-weight:600','line-height:1',
-        `background:${ACCENT}`,'color:#fff','border:none','border-radius:6px','box-shadow:0 2px 8px rgba(0,0,0,.35)','cursor:pointer','opacity:0.92',
-        'transition:opacity .2s ease, transform .1s ease','user-select:none','pointer-events:auto',
+    function createSegment(label, title, radius, padding) {
+      const seg = document.createElement('button');
+      seg.type = 'button';
+      seg.textContent = label;
+      seg.title = title;
+      seg.style.cssText = [
+        `padding:${padding}`,'margin:0','font-size:12px','font-weight:600','line-height:1',
+        `background:${ACCENT}`,'color:#fff','border:none',`border-radius:${radius}`,'cursor:pointer',
+        'transition:transform .1s ease','user-select:none','pointer-events:auto',
       ].join(';');
-      btn.onmouseenter = () => (btn.style.opacity = '1');
-      btn.onmouseleave = () => (btn.style.opacity = '0.92');
-      btn.onmousedown = () => (btn.style.transform = 'scale(0.98)');
-      btn.onmouseup = () => (btn.style.transform = 'scale(1)');
-      return btn;
+      seg.onmousedown = () => (seg.style.transform = 'scale(0.98)');
+      seg.onmouseup = () => (seg.style.transform = 'scale(1)');
+      return seg;
+    }
+
+    // Split pill: the main segment keeps the one-click video download, the caret opens the format menu.
+    function createButton() {
+      const wrap = document.createElement('div');
+      wrap.id = BTN_ID + '-' + Math.random().toString(36).slice(2, 7);
+      wrap.setAttribute('dir', 'ltr');
+      wrap.style.cssText = [
+        'position:absolute','top:10px','right:10px','z-index:2147483647','display:inline-flex','align-items:stretch',
+        'direction:ltr','border-radius:6px','box-shadow:0 2px 8px rgba(0,0,0,.35)','opacity:0.92','transition:opacity .2s ease',
+        'pointer-events:auto',
+      ].join(';');
+      wrap.onmouseenter = () => (wrap.style.opacity = '1');
+      wrap.onmouseleave = () => (wrap.style.opacity = '0.92');
+
+      const btn = createSegment('Download', 'Download this video', '6px 0 0 6px', '6px 10px');
+      const caret = createSegment('', 'More download options', '0 6px 6px 0', '6px 7px');
+      caret.style.borderLeft = '1px solid rgba(255,255,255,.45)';
+      caret.style.display = 'inline-flex';
+      caret.style.alignItems = 'center';
+      caret.setAttribute('aria-haspopup', 'menu');
+      caret.setAttribute('aria-expanded', 'false');
+      caret.setAttribute('aria-label', 'More download options');
+      try {
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('viewBox', '0 0 10 6');
+        svg.setAttribute('width', '10');
+        svg.setAttribute('height', '6');
+        svg.setAttribute('aria-hidden', 'true');
+        svg.style.display = 'block';
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('d', 'M1 1l4 4 4-4');
+        path.setAttribute('fill', 'none');
+        path.setAttribute('stroke', 'currentColor');
+        path.setAttribute('stroke-width', '1.6');
+        path.setAttribute('stroke-linecap', 'round');
+        path.setAttribute('stroke-linejoin', 'round');
+        svg.appendChild(path);
+        caret.appendChild(svg);
+      } catch { caret.textContent = '\u25BE'; }
+
+      wrap.appendChild(btn);
+      wrap.appendChild(caret);
+      return { wrap, btn, caret };
+    }
+
+    /* ---- Overlay format menu ---- */
+    const MENU_ID = 'vimeo-inline-download-menu';
+    const MENU_STYLE_ID = MENU_ID + '-style';
+    const FOLDER_NAME_KEY = 'saveFolderName';
+    const Formats = globalThis.VDDownloadOptions || null;
+    let __saveFolderName = null;
+    let __openMenu = null;
+
+    function sendRuntimeMessage(message) {
+      return new Promise((resolve) => {
+        try {
+          chrome.runtime.sendMessage(message, (resp) => { void chrome.runtime.lastError; resolve(resp); });
+        } catch { resolve(null); }
+      });
+    }
+
+    function readSaveFolderName() {
+      return new Promise((resolve) => {
+        try {
+          chrome.storage.local.get([FOLDER_NAME_KEY], (data) => {
+            __saveFolderName = (data && data[FOLDER_NAME_KEY]) || null;
+            resolve(__saveFolderName);
+          });
+        } catch { resolve(__saveFolderName); }
+      });
+    }
+
+    function ensureMenuStyles() {
+      if (document.getElementById(MENU_STYLE_ID)) return;
+      const style = document.createElement('style');
+      style.id = MENU_STYLE_ID;
+      style.textContent = `
+        .vd-ovl-menu{position:fixed;z-index:2147483647;box-sizing:border-box;min-width:220px;max-width:min(300px,calc(100vw - 8px));max-height:calc(100vh - 8px);overflow:auto;margin:0;padding:6px;background:#fff;color:#1a1a1a;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.35);font:500 13px/1.3 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;text-align:left;direction:ltr;}
+        .vd-ovl-menu *{box-sizing:border-box;font-family:inherit;letter-spacing:normal;text-transform:none;}
+        .vd-ovl-menu [hidden]{display:none !important;}
+        .vd-ovl-item{display:block;width:100%;margin:0;padding:8px 10px;border:0;border-radius:6px;background:transparent;color:inherit;font-size:13px;font-weight:500;line-height:1.3;text-align:left;cursor:pointer;}
+        .vd-ovl-item:hover,.vd-ovl-item:focus-visible{background:color-mix(in srgb, ${ACCENT} 18%, transparent);outline:none;}
+        .vd-ovl-sep{height:1px;margin:6px 4px;background:rgba(0,0,0,.1);}
+        .vd-ovl-note{padding:4px 10px;font-size:12px;color:#666;}
+        .vd-ovl-hint{padding:2px 10px 4px;font-size:12px;color:#b06000;}
+        .vd-ovl-row{display:flex;align-items:center;gap:8px;padding:4px 10px;font-size:12px;color:#555;}
+        .vd-ovl-select{flex:1;min-width:0;margin:0;padding:4px 6px;border:1px solid #ccc;border-radius:4px;background:#fff;color:#1a1a1a;font-size:12px;}
+        .vd-ovl-folder-name{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:600;color:#1a1a1a;}
+      `;
+      (document.head || document.documentElement).appendChild(style);
+    }
+
+    function positionMenu(menu, anchor) {
+      const r = anchor.getBoundingClientRect();
+      const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+      const mw = menu.offsetWidth;
+      const mh = menu.offsetHeight;
+      const left = U.clamp(r.right - mw, 4, Math.max(4, vw - mw - 4));
+      let top = r.bottom + 4;
+      if (top + mh > vh - 4) {
+        const above = r.top - mh - 4;
+        top = above >= 4 ? above : Math.max(4, vh - mh - 4);
+      }
+      menu.style.left = `${Math.round(left)}px`;
+      menu.style.top = `${Math.round(top)}px`;
+    }
+
+    function closeMenu() {
+      const open = __openMenu;
+      if (!open) return;
+      __openMenu = null;
+      try { open.cleanup(); } catch {}
+    }
+
+    function openMenu(ctx, { focusFirst = false } = {}) {
+      closeMenu();
+      ensureMenuStyles();
+      const menu = document.createElement('div');
+      menu.id = `${MENU_ID}-${Math.random().toString(36).slice(2, 7)}`;
+      menu.className = 'vd-ovl-menu';
+      menu.setAttribute('role', 'menu');
+      menu.setAttribute('dir', 'ltr');
+
+      // Resolve the clip (and its audio/subtitle info) now so the choices can be shown while the menu is open.
+      const targetPromise = resolveTarget(ctx.container, ctx.localEmbed).catch(() => null);
+      let tracks = [];
+      let subtitleSelect = null;
+
+      const addItem = (label, onSelect) => {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'vd-ovl-item';
+        item.setAttribute('role', 'menuitem');
+        item.textContent = label;
+        item.addEventListener('click', (ev) => { ev.preventDefault(); onSelect(); });
+        menu.appendChild(item);
+        return item;
+      };
+      const addEl = (className, text = '') => {
+        const el = document.createElement('div');
+        el.className = className;
+        if (text) el.textContent = text;
+        menu.appendChild(el);
+        return el;
+      };
+
+      const run = (downloadType) => {
+        let selectedSubtitleTrack = null;
+        if (downloadType === 'subtitles') {
+          const idx = subtitleSelect ? Number.parseInt(subtitleSelect.value, 10) : 0;
+          selectedSubtitleTrack = tracks[idx] || tracks[0] || null;
+          if (!selectedSubtitleTrack) return;
+        }
+        closeMenu();
+        startOverlayDownload(ctx, () => targetPromise, { downloadType, selectedSubtitleTrack });
+      };
+
+      addItem('Download Video', () => run('video'));
+      const audioItem = addItem('Download Audio Only (M4A)', () => run('audio'));
+      audioItem.hidden = true;
+      const subtitleRow = addEl('vd-ovl-row');
+      subtitleRow.hidden = true;
+      const subtitleItem = addItem('Download Subtitles', () => run('subtitles'));
+      subtitleItem.hidden = true;
+      const extrasNote = addEl('vd-ovl-note', 'Checking audio & subtitles\u2026');
+
+      addEl('vd-ovl-sep');
+      const folderRow = addEl('vd-ovl-row');
+      folderRow.appendChild(document.createTextNode('Save to'));
+      const folderName = document.createElement('span');
+      folderName.className = 'vd-ovl-folder-name';
+      folderName.setAttribute('dir', 'auto');
+      folderName.textContent = __saveFolderName || 'Ask every time';
+      folderRow.appendChild(folderName);
+      const folderHint = addEl('vd-ovl-hint');
+      folderHint.hidden = true;
+      addItem('Choose folder\u2026', () => {
+        closeMenu();
+        sendRuntimeMessage({ action: 'openChooseFolderWindow' });
+      });
+
+      const reposition = () => {
+        if (!ctx.wrap.isConnected) { closeMenu(); return; }
+        try { positionMenu(menu, ctx.wrap); } catch {}
+      };
+      const refreshFolder = async () => {
+        const name = await readSaveFolderName();
+        if (__openMenu?.menu !== menu) return;
+        folderName.textContent = name || 'Ask every time';
+        folderName.title = name || 'Ask every time';
+        folderHint.hidden = true;
+        if (name) {
+          // The folder permission can only be re-granted from an extension page, not from here.
+          const status = await sendRuntimeMessage({ action: 'getSaveFolderStatus' });
+          if (__openMenu?.menu !== menu) return;
+          if (status?.folderName === name && status.writable === false) {
+            folderHint.textContent = 'Chrome will ask where to save until you choose this folder again.';
+            folderHint.hidden = false;
+          }
+        }
+        reposition();
+      };
+
+      const stop = (ev) => ev.stopPropagation();
+      for (const type of ['click', 'dblclick', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'keydown', 'keyup', 'wheel']) {
+        menu.addEventListener(type, stop);
+      }
+      const onPointerDown = (ev) => {
+        const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+        if (path.includes(menu) || path.includes(ctx.wrap)) return;
+        closeMenu();
+      };
+      const onKeyDown = (ev) => {
+        if (ev.key !== 'Escape') return;
+        ev.stopPropagation();
+        ev.preventDefault();
+        closeMenu();
+        try { ctx.caret.focus({ preventScroll: true }); } catch {}
+      };
+      const onViewportChange = (ev) => {
+        if (ev?.type === 'scroll' && ev.target instanceof Node && menu.contains(ev.target)) return;
+        if (__openMenu?.menu === menu) reposition();
+      };
+      document.addEventListener('pointerdown', onPointerDown, true);
+      document.addEventListener('keydown', onKeyDown, true);
+      document.addEventListener('fullscreenchange', closeMenu);
+      window.addEventListener('resize', onViewportChange);
+      window.addEventListener('scroll', onViewportChange, true);
+
+      __openMenu = {
+        menu,
+        owner: ctx.wrap,
+        refreshFolder,
+        cleanup: () => {
+          document.removeEventListener('pointerdown', onPointerDown, true);
+          document.removeEventListener('keydown', onKeyDown, true);
+          document.removeEventListener('fullscreenchange', closeMenu);
+          window.removeEventListener('resize', onViewportChange);
+          window.removeEventListener('scroll', onViewportChange, true);
+          try { menu.remove(); } catch {}
+          try { ctx.caret.setAttribute('aria-expanded', 'false'); } catch {}
+        },
+      };
+
+      // In fullscreen only the fullscreen element's subtree is rendered, so host the menu there when possible.
+      const fs = document.fullscreenElement;
+      const host = (fs && !(fs instanceof HTMLVideoElement) && fs.contains(ctx.wrap)) ? fs : (document.body || document.documentElement);
+      host.appendChild(menu);
+      ctx.caret.setAttribute('aria-expanded', 'true');
+      reposition();
+      if (focusFirst) { try { menu.querySelector('.vd-ovl-item')?.focus({ preventScroll: true }); } catch {} }
+      refreshFolder();
+
+      targetPromise.then((target) => {
+        if (__openMenu?.menu !== menu) return;
+        const info = target?.videoInfo || null;
+        const showAudio = !!(Formats && Formats.canDownloadAudio(info));
+        tracks = Formats ? Formats.getSubtitleTracks(info) : [];
+        audioItem.hidden = !showAudio;
+        if (tracks.length === 1) {
+          const label = tracks[0].label || tracks[0].lang || '';
+          subtitleItem.textContent = label ? `Download Subtitles (${label})` : 'Download Subtitles';
+          subtitleItem.hidden = false;
+        } else if (tracks.length > 1) {
+          subtitleSelect = document.createElement('select');
+          subtitleSelect.className = 'vd-ovl-select';
+          subtitleSelect.setAttribute('aria-label', 'Subtitle language');
+          tracks.forEach((track, idx) => {
+            const option = document.createElement('option');
+            option.value = String(idx);
+            option.textContent = Formats.formatSubtitleTrackLabel(track, idx);
+            option.setAttribute('dir', 'auto');
+            subtitleSelect.appendChild(option);
+          });
+          subtitleSelect.value = String(Formats.getDefaultSubtitleIndex(tracks));
+          subtitleRow.appendChild(document.createTextNode('Subtitles'));
+          subtitleRow.appendChild(subtitleSelect);
+          subtitleRow.hidden = false;
+          subtitleItem.hidden = false;
+        }
+        if (showAudio || tracks.length) extrasNote.remove();
+        else extrasNote.textContent = info ? 'No audio-only or subtitle downloads for this video.' : 'Audio & subtitle options are unavailable.';
+        reposition();
+      });
+    }
+
+    function showDownloadManager() {
+      try { if (globalThis.globalDownloadManager) globalThis.globalDownloadManager.show(); else chrome.runtime.sendMessage({ action: 'openDownloadManager' }); } catch {}
+    }
+
+    // Shared by the one-click button and the menu items; getTarget lets the menu reuse its already-started lookup.
+    async function startOverlayDownload(ctx, getTarget, { downloadType = 'video', selectedSubtitleTrack = null } = {}) {
+      const { btn, caret } = ctx;
+      if (btn.disabled) return;
+      const prev = btn.textContent;
+      btn.disabled = true; caret.disabled = true; btn.textContent = 'Starting...';
+      try {
+        showDownloadManager();
+        const target = await getTarget();
+        if (!target) return;
+        await sendRuntimeMessage({
+          action: 'downloadVideo',
+          url: target.targetUrl,
+          configUrl: target.configUrl || undefined,
+          embedInfo: target.embedInfo,
+          videoInfo: target.videoInfo || undefined,
+          selectedQualityIndex: null,
+          downloadType,
+          selectedSubtitleTrack: selectedSubtitleTrack || undefined,
+          source: 'overlay',
+        });
+      } catch {} finally {
+        try { btn.disabled = false; caret.disabled = false; btn.textContent = prev || 'Download'; } catch {}
+      }
     }
 
     function findLocalEmbedForContainer(container) {
@@ -825,208 +1139,204 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       } catch { return null; }
     }
 
+    // Works out which clip this overlay targets (playlists, OTT pages, nested embeds) and fetches its info.
+    async function resolveTarget(container, localEmbed) {
+      const readOttConfig = () => {
+        try {
+          if (globalThis.OTTData && (globalThis.OTTData.config_url || globalThis.OTTData.player?.config_url)) {
+            return globalThis.OTTData.config_url || globalThis.OTTData.player?.config_url || null;
+          }
+        } catch {}
+        try {
+          const scripts = Array.from(document.scripts || []);
+          for (const scriptEl of scripts) {
+            const text = scriptEl?.textContent || scriptEl?.innerText || '';
+            if (!text || text.indexOf('window.OTTData') === -1) continue;
+            const idx = text.indexOf('window.OTTData');
+            const brace = text.indexOf('{', idx);
+            if (brace === -1) continue;
+            let d = 0, end = -1;
+            for (let i = brace; i < text.length; i++) {
+              const ch = text[i]; if (ch === '{') d++; else if (ch === '}') { d--; if (d === 0) { end = i; break; } }
+            }
+            if (end !== -1) {
+              try { const parsed = JSON.parse(text.slice(brace, end + 1)); return parsed?.config_url || parsed?.player?.config_url || null; } catch {}
+            }
+          }
+        } catch {}
+        return null;
+      };
+
+      let targetUrl = window.location.href;
+      let embedInfo = localEmbed || null;
+      // Try to capture the active playlist item from within the Vimeo frame (DOM-based)
+      let activeDomSelection = null;
+      try {
+        activeDomSelection = await new Promise((resolve) => {
+          try { chrome.runtime.sendMessage({ action: 'getActiveVimeoSelection' }, resolve); } catch { resolve(null); }
+        });
+      } catch {}
+
+      if (!embedInfo) {
+        try {
+          const isPlayerFrame = /(^|\.)player\.vimeo\.com$/i.test(window.location.hostname || '');
+          if (isPlayerFrame) {
+            let vid = null;
+            try { if (window.playerConfig?.video?.id) vid = String(window.playerConfig.video.id); } catch {}
+            if (!vid) { const m = (window.location.pathname || '').match(/\/video\/(\d+)/); if (m?.[1]) vid = String(m[1]); }
+            const src = window.location.href;
+            const referer = document.referrer || window.location.href;
+            if (vid || src) {
+              embedInfo = {
+                iframeSrc: src || (vid ? `https://player.vimeo.com/video/${vid}` : null),
+                videoId: vid || null,
+                pageUrl: referer,
+                embedType: 'playerFrame-overlay',
+                title: (window.playerConfig?.video?.title) || document.title || null,
+              };
+              targetUrl = src || targetUrl;
+            }
+          }
+        } catch {}
+      }
+
+      let configUrl = readOttConfig();
+      if (typeof configUrl === 'string') {
+        try {
+          configUrl = configUrl.replace(/\\u0026/g, '&');
+          const u = new URL(configUrl);
+          const m = u.pathname.match(/\/video\/(\d+)/);
+          const vid = m?.[1] ? String(m[1]) : null;
+          if (vid) {
+            targetUrl = `https://player.vimeo.com/video/${vid}`;
+            embedInfo = {
+              ...(localEmbed || {}),
+              iframeSrc: (localEmbed && localEmbed.iframeSrc) || targetUrl,
+              videoId: vid,
+              pageUrl: window.location.href,
+              embedType: (localEmbed?.embedType) ? `${localEmbed.embedType}+ottdata-inline` : 'ottdata-inline',
+              title: (globalThis.OTTData?.video?.title) || document.title || null,
+              configUrl,
+            };
+          }
+        } catch {}
+      }
+
+      const ensureEmbed = async () => {
+        if (embedInfo) return embedInfo;
+        try {
+          const result = await new Promise((resolve) => {
+            try { chrome.runtime.sendMessage({ action: 'findVimeoEmbed' }, resolve); } catch { resolve(null); }
+          });
+          if (result && result.multipleEmbeds && Array.isArray(result.embeds)) {
+            const byIdEq = (a, b) => String(a || '') === String(b || '');
+            let preferred = null;
+            // 0) DOM-based active selection inside the Vimeo playlist (title/id)
+            const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+            if (activeDomSelection) {
+              if (activeDomSelection.videoId) {
+                preferred = result.embeds.find(e => byIdEq(e?.videoId, activeDomSelection.videoId)) || null;
+              }
+              if (!preferred && activeDomSelection.title) {
+                const t = norm(activeDomSelection.title);
+                preferred = result.embeds.find(e => norm(e?.title) === t) ||
+                            result.embeds.find(e => norm(e?.title).includes(t) || t.includes(norm(e?.title))) || null;
+              }
+            }
+            // 1) If we can read the active player id, prefer it
+            try {
+              const activeId = await probeActiveVideoId(container);
+              if (activeId) {
+                preferred = result.embeds.find(e => byIdEq(e?.videoId, activeId))
+                  || result.embeds.find(e => {
+                    try { const m = new URL(e?.configUrl || '', 'https://example.com').pathname.match(/\/video\/(\d+)/); return m && byIdEq(m[1], activeId); } catch { return false; }
+                  }) || null;
+              }
+            } catch {}
+            // 2) If we have a local iframe/embed, try to match it
+            if (!preferred && localEmbed && (localEmbed.videoId || localEmbed.iframeSrc)) {
+              preferred = result.embeds.find(e =>
+                (localEmbed.videoId && byIdEq(e.videoId, localEmbed.videoId)) ||
+                (localEmbed.iframeSrc && byIdEq(e.iframeSrc, localEmbed.iframeSrc))
+              ) || null;
+            }
+            // 3) Fall back to a good candidate with config or id
+            preferred = preferred || result.embeds.find(e => e && (e.configUrl || e.videoId)) || result.embeds[0];
+            return preferred || null;
+          } else if (result && (result.videoId || result.configUrl || result.iframeSrc)) {
+            return result;
+          }
+        } catch {}
+        return null;
+      };
+
+      const resolvedEmbed = await ensureEmbed();
+
+      // If ensureEmbed could not resolve to the active clip and we can still probe, set URL by active id
+      try {
+        if (!resolvedEmbed || !resolvedEmbed.videoId) {
+          const activeIdFallback = await probeActiveVideoId(container);
+          if (activeIdFallback) {
+            embedInfo = { ...(embedInfo || {}), ...(resolvedEmbed || {}), videoId: String(activeIdFallback), iframeSrc: `https://player.vimeo.com/video/${activeIdFallback}`, embedType: (resolvedEmbed?.embedType ? resolvedEmbed.embedType + '+active-probe' : 'active-probe') };
+            targetUrl = embedInfo.iframeSrc;
+          }
+        }
+      } catch {}
+      if (resolvedEmbed) {
+        try {
+          if (!configUrl && resolvedEmbed.configUrl) configUrl = resolvedEmbed.configUrl;
+          if ((!embedInfo || !embedInfo.videoId) && resolvedEmbed.videoId) {
+            embedInfo = { ...(embedInfo || {}), ...resolvedEmbed };
+          }
+          if (!targetUrl || /vhx\.tv\//i.test(targetUrl)) {
+            if (resolvedEmbed.iframeSrc) targetUrl = resolvedEmbed.iframeSrc;
+            else if (resolvedEmbed.videoId) targetUrl = `https://player.vimeo.com/video/${resolvedEmbed.videoId}`;
+          }
+        } catch {}
+      }
+
+      let videoInfo = null;
+      try { if (typeof extractVideoInfo === 'function') videoInfo = extractVideoInfo(targetUrl); } catch {}
+
+      try {
+        const viResp = await new Promise((resolve) => {
+          try {
+            chrome.runtime.sendMessage(
+              { action: 'getVideoInfo', url: targetUrl, embedInfo: (embedInfo || resolvedEmbed || undefined), source: 'overlay' },
+              resolve
+            );
+          } catch { resolve(null); }
+        });
+        if (viResp?.success && viResp.videoInfo) videoInfo = viResp.videoInfo || videoInfo;
+      } catch {}
+
+      return { targetUrl, configUrl, embedInfo: (embedInfo || resolvedEmbed || undefined), videoInfo };
+    }
+
     function attachButton(container) {
       if (!__vimeoIsActivated) return;
       if (!container || hasInjected.has(container)) return;
       if (container instanceof HTMLVideoElement || container instanceof HTMLIFrameElement) container = container.parentElement || document.body;
       if (container.querySelector(`[id^='${BTN_ID}']`)) { hasInjected.add(container); return; }
 
-      const btn = createButton();
+      const { wrap, btn, caret } = createButton();
       const localEmbed = findLocalEmbedForContainer(container);
+      const ctx = { wrap, btn, caret, container, localEmbed };
 
-      btn.addEventListener('click', async (ev) => {
-        try {
-          ev.stopPropagation(); ev.preventDefault();
-          btn.disabled = true; const prev = btn.textContent; btn.textContent = 'Starting...';
-          try { if (globalThis.globalDownloadManager) globalThis.globalDownloadManager.show(); else chrome.runtime.sendMessage({ action: 'openDownloadManager' }); } catch {}
-
-          const readOttConfig = () => {
-            try {
-              if (globalThis.OTTData && (globalThis.OTTData.config_url || globalThis.OTTData.player?.config_url)) {
-                return globalThis.OTTData.config_url || globalThis.OTTData.player?.config_url || null;
-              }
-            } catch {}
-            try {
-              const scripts = Array.from(document.scripts || []);
-              for (const scriptEl of scripts) {
-                const text = scriptEl?.textContent || scriptEl?.innerText || '';
-                if (!text || text.indexOf('window.OTTData') === -1) continue;
-                const idx = text.indexOf('window.OTTData');
-                const brace = text.indexOf('{', idx);
-                if (brace === -1) continue;
-                let d = 0, end = -1;
-                for (let i = brace; i < text.length; i++) {
-                  const ch = text[i]; if (ch === '{') d++; else if (ch === '}') { d--; if (d === 0) { end = i; break; } }
-                }
-                if (end !== -1) {
-                  try { const parsed = JSON.parse(text.slice(brace, end + 1)); return parsed?.config_url || parsed?.player?.config_url || null; } catch {}
-                }
-              }
-            } catch {}
-            return null;
-          };
-
-          let targetUrl = window.location.href;
-          let embedInfo = localEmbed || null;
-          // Try to capture the active playlist item from within the Vimeo frame (DOM-based)
-          let activeDomSelection = null;
-          try {
-            activeDomSelection = await new Promise((resolve) => {
-              try { chrome.runtime.sendMessage({ action: 'getActiveVimeoSelection' }, resolve); } catch { resolve(null); }
-            });
-          } catch {}
-
-          if (!embedInfo) {
-            try {
-              const isPlayerFrame = /(^|\.)player\.vimeo\.com$/i.test(window.location.hostname || '');
-              if (isPlayerFrame) {
-                let vid = null;
-                try { if (window.playerConfig?.video?.id) vid = String(window.playerConfig.video.id); } catch {}
-                if (!vid) { const m = (window.location.pathname || '').match(/\/video\/(\d+)/); if (m?.[1]) vid = String(m[1]); }
-                const src = window.location.href;
-                const referer = document.referrer || window.location.href;
-                if (vid || src) {
-                  embedInfo = {
-                    iframeSrc: src || (vid ? `https://player.vimeo.com/video/${vid}` : null),
-                    videoId: vid || null,
-                    pageUrl: referer,
-                    embedType: 'playerFrame-overlay',
-                    title: (window.playerConfig?.video?.title) || document.title || null,
-                  };
-                  targetUrl = src || targetUrl;
-                }
-              }
-            } catch {}
-          }
-
-          let configUrl = readOttConfig();
-          if (typeof configUrl === 'string') {
-            try {
-              configUrl = configUrl.replace(/\\u0026/g, '&');
-              const u = new URL(configUrl);
-              const m = u.pathname.match(/\/video\/(\d+)/);
-              const vid = m?.[1] ? String(m[1]) : null;
-              if (vid) {
-                targetUrl = `https://player.vimeo.com/video/${vid}`;
-                embedInfo = {
-                  ...(localEmbed || {}),
-                  iframeSrc: (localEmbed && localEmbed.iframeSrc) || targetUrl,
-                  videoId: vid,
-                  pageUrl: window.location.href,
-                  embedType: (localEmbed?.embedType) ? `${localEmbed.embedType}+ottdata-inline` : 'ottdata-inline',
-                  title: (globalThis.OTTData?.video?.title) || document.title || null,
-                  configUrl,
-                };
-              }
-            } catch {}
-          }
-
-          const ensureEmbed = async () => {
-            if (embedInfo) return embedInfo;
-            try {
-              const result = await new Promise((resolve) => {
-                try { chrome.runtime.sendMessage({ action: 'findVimeoEmbed' }, resolve); } catch { resolve(null); }
-              });
-              if (result && result.multipleEmbeds && Array.isArray(result.embeds)) {
-                const byIdEq = (a, b) => String(a || '') === String(b || '');
-                let preferred = null;
-                // 0) DOM-based active selection inside the Vimeo playlist (title/id)
-                const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
-                if (activeDomSelection) {
-                  if (activeDomSelection.videoId) {
-                    preferred = result.embeds.find(e => byIdEq(e?.videoId, activeDomSelection.videoId)) || null;
-                  }
-                  if (!preferred && activeDomSelection.title) {
-                    const t = norm(activeDomSelection.title);
-                    preferred = result.embeds.find(e => norm(e?.title) === t) ||
-                                result.embeds.find(e => norm(e?.title).includes(t) || t.includes(norm(e?.title))) || null;
-                  }
-                }
-                // 1) If we can read the active player id, prefer it
-                try {
-                  const activeId = await probeActiveVideoId(container);
-                  if (activeId) {
-                    preferred = result.embeds.find(e => byIdEq(e?.videoId, activeId))
-                      || result.embeds.find(e => {
-                        try { const m = new URL(e?.configUrl || '', 'https://example.com').pathname.match(/\/video\/(\d+)/); return m && byIdEq(m[1], activeId); } catch { return false; }
-                      }) || null;
-                  }
-                } catch {}
-                // 2) If we have a local iframe/embed, try to match it
-                if (!preferred && localEmbed && (localEmbed.videoId || localEmbed.iframeSrc)) {
-                  preferred = result.embeds.find(e =>
-                    (localEmbed.videoId && byIdEq(e.videoId, localEmbed.videoId)) ||
-                    (localEmbed.iframeSrc && byIdEq(e.iframeSrc, localEmbed.iframeSrc))
-                  ) || null;
-                }
-                // 3) Fall back to a good candidate with config or id
-                preferred = preferred || result.embeds.find(e => e && (e.configUrl || e.videoId)) || result.embeds[0];
-                return preferred || null;
-              } else if (result && (result.videoId || result.configUrl || result.iframeSrc)) {
-                return result;
-              }
-            } catch {}
-            return null;
-          };
-
-          const resolvedEmbed = await ensureEmbed();
-
-          // If ensureEmbed could not resolve to the active clip and we can still probe, set URL by active id
-          try {
-            if (!resolvedEmbed || !resolvedEmbed.videoId) {
-              const activeIdFallback = await probeActiveVideoId(container);
-              if (activeIdFallback) {
-                embedInfo = { ...(embedInfo || {}), ...(resolvedEmbed || {}), videoId: String(activeIdFallback), iframeSrc: `https://player.vimeo.com/video/${activeIdFallback}`, embedType: (resolvedEmbed?.embedType ? resolvedEmbed.embedType + '+active-probe' : 'active-probe') };
-                targetUrl = embedInfo.iframeSrc;
-              }
-            }
-          } catch {}
-          if (resolvedEmbed) {
-            try {
-              if (!configUrl && resolvedEmbed.configUrl) configUrl = resolvedEmbed.configUrl;
-              if ((!embedInfo || !embedInfo.videoId) && resolvedEmbed.videoId) {
-                embedInfo = { ...(embedInfo || {}), ...resolvedEmbed };
-              }
-              if (!targetUrl || /vhx\.tv\//i.test(targetUrl)) {
-                if (resolvedEmbed.iframeSrc) targetUrl = resolvedEmbed.iframeSrc;
-                else if (resolvedEmbed.videoId) targetUrl = `https://player.vimeo.com/video/${resolvedEmbed.videoId}`;
-              }
-            } catch {}
-          }
-
-          let videoInfo = null;
-          try { if (typeof extractVideoInfo === 'function') videoInfo = extractVideoInfo(targetUrl); } catch {}
-
-          try {
-            const viResp = await new Promise((resolve) => {
-              try {
-                chrome.runtime.sendMessage(
-                  { action: 'getVideoInfo', url: targetUrl, embedInfo: (embedInfo || resolvedEmbed || undefined), source: 'overlay' },
-                  resolve
-                );
-              } catch { resolve(null); }
-            });
-            if (viResp?.success && viResp.videoInfo) videoInfo = viResp.videoInfo || videoInfo;
-          } catch {}
-
-          chrome.runtime.sendMessage(
-            {
-              action: 'downloadVideo',
-              url: targetUrl,
-              configUrl: configUrl || undefined,
-              embedInfo: (embedInfo || resolvedEmbed || undefined),
-              videoInfo: videoInfo || undefined,
-              selectedQualityIndex: null,
-              source: 'overlay',
-            },
-            () => { try { btn.disabled = false; btn.textContent = prev; } catch {} }
-          );
-        } catch {
-          try { btn.disabled = false; btn.textContent = 'Download'; } catch {}
-        }
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation(); ev.preventDefault();
+        closeMenu();
+        startOverlayDownload(ctx, () => resolveTarget(container, localEmbed), { downloadType: 'video' });
       }, { capture: true });
 
-      container.appendChild(btn);
+      caret.addEventListener('click', (ev) => {
+        ev.stopPropagation(); ev.preventDefault();
+        if (__openMenu?.owner === wrap) { closeMenu(); return; }
+        // detail === 0 means keyboard activation: move focus into the menu.
+        openMenu(ctx, { focusFirst: ev.detail === 0 });
+      }, { capture: true });
+
+      container.appendChild(wrap);
       hasInjected.add(container);
     }
 
@@ -1075,6 +1385,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           __vimeoIsActivated = !!changes.isActivated.newValue;
           if (__vimeoIsActivated) { try { scanAndAttach(document); } catch {} }
           else removeOverlayButtons(document);
+        }
+        if (area === 'local' && U.has(changes, FOLDER_NAME_KEY)) {
+          __saveFolderName = changes[FOLDER_NAME_KEY].newValue || null;
+          try { __openMenu?.refreshFolder(); } catch {}
         }
       });
     } catch {}

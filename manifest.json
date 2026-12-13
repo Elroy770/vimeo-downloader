@@ -52,6 +52,7 @@
       "js": [
         "site-config.js",
         "logger.js",
+        "download-options.js",
         "content-enhanced.js"
       ],
       "run_at": "document_idle",
