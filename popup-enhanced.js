@@ -32,6 +32,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const subtitleSelectRow = document.getElementById("subtitleSelectRow");
   const subtitleSelect = document.getElementById("subtitleSelect");
   const downloadSubtitlesBtn = document.getElementById("downloadSubtitlesBtn");
+  const saveFolderNameEl = document.getElementById("saveFolderName");
+  const chooseSaveFolderBtn = document.getElementById("chooseSaveFolderBtn");
   const progressContainer = document.getElementById("progress");
   const progressFill = document.getElementById("progressFill");
   const progressText = document.getElementById("progressText");
@@ -662,6 +664,29 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Removed manual URL processing function - now handles auto-detection only
 
+  async function renderSaveFolderName() {
+    if (!saveFolderNameEl || !globalThis.VDSaveFolder) return;
+    let name = null;
+    try { name = await VDSaveFolder.getFolderName(); } catch (_) {}
+    const label = name || "Ask every time";
+    saveFolderNameEl.textContent = label;
+    saveFolderNameEl.title = label;
+  }
+
+  // Must run inside the click's user activation: re-grants folder access after a browser restart.
+  async function ensureSaveFolderAccess() {
+    if (!globalThis.VDSaveFolder) return true;
+    let name = null;
+    try { name = await VDSaveFolder.getFolderName(); } catch (_) {}
+    if (!name) return true;
+    try {
+      if (await VDSaveFolder.getWritableHandle({ request: true })) return true;
+    } catch (error) {
+      console.warn("Save folder permission request failed:", error);
+    }
+    return false;
+  }
+
   async function startDownloadRequest({
     downloadType = "video",
     selectedQualityIndex = null,
@@ -675,6 +700,11 @@ document.addEventListener("DOMContentLoaded", () => {
       );
       updateDownloadActionAvailability();
       return;
+    }
+
+    const saveFolderReady = await ensureSaveFolderAccess();
+    if (!saveFolderReady) {
+      statusLabel = "No access to the chosen folder — Chrome will ask where to save.";
     }
 
     if (!currentVideoInfo) {
@@ -845,6 +875,25 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Event Listeners
   downloadBtn.addEventListener("click", handleDownload);
+  if (chooseSaveFolderBtn) {
+    chooseSaveFolderBtn.addEventListener("click", () => {
+      // The popup closes when a native dialog takes focus, so pick the folder in a small window.
+      chrome.windows.create({
+        url: chrome.runtime.getURL("choose-folder.html"),
+        type: "popup",
+        width: 460,
+        height: 280,
+      });
+    });
+  }
+  renderSaveFolderName();
+  try {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === "local" && changes?.[globalThis.VDSaveFolder?.NAME_STORAGE_KEY]) {
+        renderSaveFolderName();
+      }
+    });
+  } catch (_) {}
   if (downloadAudioBtn) {
     downloadAudioBtn.addEventListener("click", handleDownloadAudio);
   }

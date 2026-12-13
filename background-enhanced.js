@@ -75,6 +75,7 @@ async function ensureTrialDownloadAccess(...sources) {
 }
 import "./logger.js";
 import "./auth.js";
+import "./save-folder.js";
 import { createTrialReservationTracker, withTrialReservation } from './trial-reservation.js';
 // Settles serp-auth trial reservations on Chrome's own download outcome (trial-reservation.js).
 const trialReservationTracker = createTrialReservationTracker();
@@ -3914,6 +3915,99 @@ const parseM3U8 = (content) => {
   return result;
 };
 
+// Progress callbacks for folder saves running in the offscreen document, keyed by job id.
+const __saveFolderJobListeners = new Map();
+
+// Saves a URL or Blob into the folder chosen in the popup (via the offscreen document).
+// Returns false when no folder is set or it can't be used, so callers fall back to Save As.
+async function trySaveToChosenFolder({ url = null, blob = null, fileName, options = {} }) {
+  let folderName = null;
+  try { folderName = await globalThis.VDSaveFolder?.getFolderName(); } catch (_) {}
+  if (!folderName) return false;
+
+  const forcedDownloadId = options?.downloadId != null ? String(options.downloadId) : null;
+  const abortSignal = options?.abortSignal || null;
+  const dmKey = forcedDownloadId || `folder_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const utils = createBoundUtils({ ...options, queueDownloadId: dmKey }, { filename: fileName, downloadId: dmKey });
+  const jobId = uuidv4();
+  const transferKey = blob ? `transfer_${jobId}` : null;
+  const holdOffscreen = () => {
+    offscreenPreventCloseUntil = Math.max(offscreenPreventCloseUntil || 0, Date.now() + 15 * 60 * 1000);
+    resetOffscreenIdleTimer();
+  };
+
+  try {
+    if (transferKey) await globalThis.VDSaveFolder.putTransfer(transferKey, blob);
+    await createFastStreamOffscreenDocument();
+  } catch (error) {
+    console.warn(" Folder save unavailable, falling back to Save As:", error);
+    if (transferKey) await globalThis.VDSaveFolder.deleteTransfer(transferKey);
+    return false;
+  }
+  holdOffscreen();
+
+  try {
+    __downloadIdToName.set(dmKey, fileName || 'Video');
+    __dmCurrentId = dmKey;
+    __dmCurrentName = fileName || 'Video';
+  } catch (_) {}
+
+  const blobSize = blob?.size || 0;
+  utils.sendProgressUpdate(blob ? 90 : 0, `Saving to "${folderName}"...`, "", {
+    downloadId: dmKey,
+    downloaded: 0,
+    total: blobSize,
+  });
+
+  __saveFolderJobListeners.set(jobId, (received, total) => {
+    holdOffscreen();
+    const pct = total > 0 ? Math.min(99, (received / total) * 100) : 0;
+    const mbReceived = (received / 1024 / 1024).toFixed(1);
+    const status = total > 0
+      ? `Saving to "${folderName}"... ${mbReceived}/${(total / 1024 / 1024).toFixed(1)} MB`
+      : `Saving to "${folderName}"... ${mbReceived} MB`;
+    utils.sendProgressUpdate(pct, status, "", { downloadId: dmKey, downloaded: received, total });
+    try {
+      utils.sendProgressToContentScript(fileName, received, total, pct, status, { awaitingUserInteraction: false });
+    } catch (_) {}
+  });
+
+  const cancelWatcher = setInterval(() => {
+    if (__dmCancelledIds.has(dmKey) || abortSignal?.aborted) {
+      chrome.runtime.sendMessage({ type: "SAVE_TO_FOLDER_CANCEL", jobId }).catch(() => {});
+    }
+  }, 500);
+
+  let result;
+  try {
+    result = await chrome.runtime.sendMessage({ type: "SAVE_TO_FOLDER", jobId, url, transferKey, fileName });
+  } catch (error) {
+    result = { success: false, error: error?.message || String(error) };
+  } finally {
+    clearInterval(cancelWatcher);
+    __saveFolderJobListeners.delete(jobId);
+    if (transferKey) await globalThis.VDSaveFolder.deleteTransfer(transferKey);
+    scheduleOffscreenIdleClose();
+  }
+
+  if (result?.success) {
+    const savedName = result.fileName || fileName;
+    const message = `Saved to "${result.folderName || folderName}": ${savedName}`;
+    console.log(` ${message}`);
+    utils.sendProgressUpdate(100, message, "", { downloadId: dmKey, downloaded: blobSize, total: blobSize });
+    try {
+      utils.sendProgressToContentScript(savedName, blobSize, blobSize, 100, 'Completed', { awaitingUserInteraction: false });
+    } catch (_) {}
+    utils.sendDownloadComplete(message);
+    return true;
+  }
+  if (result?.cancelled || __dmCancelledIds.has(dmKey) || abortSignal?.aborted) {
+    throw new Error('Download cancelled by user');
+  }
+  console.warn(` Saving to folder "${folderName}" failed, falling back to Save As:`, result?.error || result?.code);
+  return false;
+}
+
 // Browser-compatible download function
 async function downloadFile(url, fileName, options = {}) {
   console.log(` Starting direct download from: ${url}`);
@@ -3928,6 +4022,7 @@ async function downloadFile(url, fileName, options = {}) {
       ? String(options.queueDownloadId)
       : forcedDownloadId;
     const boundUtils = createBoundUtils({ ...options, queueDownloadId }, { filename: fileName, downloadId: queueDownloadId });
+    if (await trySaveToChosenFolder({ url, fileName, options })) return;
     // First, try to download directly from the URL using Chrome's download API
     // This is the most memory-efficient approach
     const ALWAYS_USE_BLOB_FOR_DIRECT = false;
@@ -4256,6 +4351,7 @@ async function downloadFile(url, fileName, options = {}) {
 }
 
 async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
+    if (await trySaveToChosenFolder({ blob, fileName, options })) return;
     const forcedDownloadId = options?.downloadId != null ? String(options.downloadId) : null;
     const abortSignal = options?.abortSignal || null;
     const blobSize = blob?.size || 0;
@@ -12380,6 +12476,11 @@ async function findVimeoEmbed() {
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   console.log(" Background received message:", request);
+
+  if (request?.type === "SAVE_TO_FOLDER_PROGRESS") {
+    try { __saveFolderJobListeners.get(request.jobId)?.(request.received || 0, request.total || 0); } catch (_) {}
+    return;
+  }
 
   // Offscreen asks us to save a blob URL it owns, always showing the native Save dialog.
   if (request?.type === "FASTSTREAM_SAVE_AS") {
