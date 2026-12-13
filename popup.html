@@ -138,44 +138,6 @@
           </div>
         </div>
 
-        <div id="serverDownloadSection" class="server-download-section">
-          <div class="server-settings">
-            <div class="server-setting-row">
-              <label for="serverUrlInput">Server URL:</label>
-              <input type="text" id="serverUrlInput" placeholder="http://your-server:18080" class="server-input">
-            </div>
-            <div class="server-setting-row">
-              <label for="driveFolderInput">Drive Folder:</label>
-              <input type="text" id="driveFolderInput" placeholder="ono/mechina/COURSE_NAME" class="server-input">
-              <button id="browseFoldersBtn" class="browse-folders-btn" title="Browse folders">📁</button>
-            </div>
-          </div>
-          <div id="folderBrowser" class="folder-browser hidden">
-            <div class="folder-browser-header">
-              <button id="folderBackBtn" class="folder-nav-btn" title="Back">←</button>
-              <span id="currentFolderPath" class="current-folder-path">ono/mechina</span>
-              <button id="folderRefreshBtn" class="folder-nav-btn" title="Refresh">⟳</button>
-            </div>
-            <div id="folderList" class="folder-list"></div>
-            <div class="folder-create-row">
-              <input type="text" id="newFolderInput" placeholder="New folder name" class="server-input">
-              <button id="createFolderBtn" class="create-folder-btn">Create</button>
-            </div>
-          </div>
-          <div class="server-buttons">
-            <button id="serverDownloadVideoBtn" class="download-btn server-download-btn" disabled>
-              <span class="btn-text">⬆ Download to Server (Video)</span>
-            </button>
-            <button id="serverDownloadAudioBtn" class="download-btn secondary-download-btn server-download-btn" disabled>
-              <span class="btn-text">⬆ Download to Server (Audio)</span>
-            </button>
-            <button id="serverDownloadSubtitlesBtn" class="download-btn secondary-download-btn server-download-btn" disabled>
-              <span class="btn-text">⬆ Download to Server (Subtitles)</span>
-            </button>
-          </div>
-          <div id="serverStatus" class="server-status hidden"></div>
-        </div>
-
         <div id="progress" class="progress-container hidden">
           <div class="progress-bar">
             <div id="progressFill" class="progress-fill"></div>
