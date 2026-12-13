@@ -23,7 +23,19 @@ document.addEventListener("DOMContentLoaded", () => {
   const videoSelectionSection = document.getElementById(
     "videoSelectionSection"
   );
+  const selectAllVideosCheckbox = document.getElementById(
+    "selectAllVideosCheckbox"
+  );
+  const selectedVideosCount = document.getElementById("selectedVideosCount");
   const videoList = document.getElementById("videoList");
+  const batchProgress = document.getElementById("batchProgress");
+  const batchProgressText = document.getElementById("batchProgressText");
+  const batchProgressFill = document.getElementById("batchProgressFill");
+  const downloadSelectedBtn = document.getElementById("downloadSelectedBtn");
+  const downloadSelectedBtnText = document.getElementById(
+    "downloadSelectedBtnText"
+  );
+  const backToVideoListBtn = document.getElementById("backToVideoListBtn");
   const qualitySection = document.getElementById("qualitySection");
   const qualitySelect = document.getElementById("qualitySelect");
   const extraDownloadsSection = document.getElementById("extraDownloadsSection");
@@ -46,8 +58,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
   let currentVideoInfo = null;
   let selectedVideoIndex = null;
+  let selectedVideoIndices = new Set();
   let multipleVideos = [];
   let downloadInProgress = false;
+  let batchQueueInProgress = false;
+  let activeBatchSummary = null;
   let lastDownloadId = null;
   let currentQualityOptions = [];
   let currentTextTracks = [];
@@ -202,8 +217,83 @@ document.addEventListener("DOMContentLoaded", () => {
     formatSubtitleTrackLabel,
   } = globalThis.VDDownloadOptions;
 
+  function sendRuntimeMessage(payload) {
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(payload, (reply) => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        resolve(reply || null);
+      });
+    });
+  }
+
+  function setBatchProgress(percentage, text) {
+    if (!batchProgress) return;
+    batchProgress.classList.remove("hidden");
+    if (batchProgressText && typeof text === "string") {
+      batchProgressText.textContent = text;
+    }
+    if (batchProgressFill && typeof percentage === "number" && Number.isFinite(percentage)) {
+      const clamped = Math.max(0, Math.min(100, Math.round(percentage)));
+      batchProgressFill.style.width = `${clamped}%`;
+    }
+  }
+
+  function hideBatchProgress() {
+    if (!batchProgress) return;
+    batchProgress.classList.add("hidden");
+    if (batchProgressText) batchProgressText.textContent = "";
+    if (batchProgressFill) batchProgressFill.style.width = "0%";
+  }
+
+  function updateMultiSelectionUI() {
+    const total = Array.isArray(multipleVideos) ? multipleVideos.length : 0;
+    const count = selectedVideoIndices.size;
+    const controlsLocked = !hasDownloadAccess || downloadInProgress || batchQueueInProgress;
+
+    if (selectedVideosCount) {
+      selectedVideosCount.textContent = total > 0 ? `${count} of ${total} selected` : `${count} selected`;
+    }
+    if (downloadSelectedBtnText) {
+      downloadSelectedBtnText.textContent = `Download selected (${count})`;
+    }
+    if (downloadSelectedBtn) {
+      downloadSelectedBtn.disabled = controlsLocked || count === 0;
+    }
+    if (selectAllVideosCheckbox) {
+      selectAllVideosCheckbox.disabled = downloadInProgress || batchQueueInProgress || total === 0;
+      selectAllVideosCheckbox.checked = total > 0 && count === total;
+      selectAllVideosCheckbox.indeterminate = count > 0 && count < total;
+    }
+    if (videoList) {
+      videoList.querySelectorAll(".video-item").forEach((item) => {
+        const idx = Number.parseInt(item.dataset.index, 10);
+        const isChecked = Number.isInteger(idx) && selectedVideoIndices.has(idx);
+        item.classList.toggle("checked", isChecked);
+        const cb = item.querySelector(".video-item-checkbox");
+        if (cb) {
+          cb.checked = isChecked;
+          cb.disabled = downloadInProgress || batchQueueInProgress;
+        }
+        const singleBtn = item.querySelector(".video-item-single-btn");
+        if (singleBtn) {
+          singleBtn.disabled = downloadInProgress || batchQueueInProgress;
+        }
+      });
+    }
+    if (backToVideoListBtn) {
+      backToVideoListBtn.disabled = downloadInProgress || batchQueueInProgress;
+    }
+  }
+
   function updateDownloadActionAvailability() {
-    try { downloadBtn.classList.remove("hidden"); } catch {}
+    const isSelectionVisible =
+      videoSelectionSection && !videoSelectionSection.classList.contains("hidden");
+    if (!isSelectionVisible) {
+      try { downloadBtn.classList.remove("hidden"); } catch {}
+    }
     const baseDisabled = !hasDownloadAccess || downloadInProgress || !currentVideoInfo;
     downloadBtn.disabled = baseDisabled;
     if (downloadAudioBtn) {
@@ -212,28 +302,53 @@ document.addEventListener("DOMContentLoaded", () => {
     if (downloadSubtitlesBtn) {
       downloadSubtitlesBtn.disabled = baseDisabled || currentTextTracks.length === 0;
     }
+    updateMultiSelectionUI();
   }
 
   async function queryBackgroundDownloadState() {
     try {
-      const response = await new Promise((resolve, reject) => {
-        chrome.runtime.sendMessage({ action: "checkDownloadStatus" }, (reply) => {
-          if (chrome.runtime.lastError) {
-            reject(new Error(chrome.runtime.lastError.message));
-            return;
-          }
-          resolve(reply || null);
-        });
-      });
+      const [statusResult, queueResult] = await Promise.allSettled([
+        sendRuntimeMessage({ action: "checkDownloadStatus" }),
+        sendRuntimeMessage({ action: "getQueueStatus" }),
+      ]);
+      const response = statusResult.status === "fulfilled" ? statusResult.value : null;
+      const queueResponse = queueResult.status === "fulfilled" ? queueResult.value : null;
+
+      const queueSummary = queueResponse?.success ? queueResponse.queue : null;
+      const downloadingCount = Number(queueSummary?.downloading || 0);
+      const queuedCount = Number(queueSummary?.queued || 0);
+      const activeCount = Math.max(
+        response?.success ? Number(response.activeCount || 0) : 0,
+        downloadingCount
+      );
+      const inProgress = Boolean(
+        (response?.success && response?.inProgress) ||
+        downloadingCount > 0 ||
+        queuedCount > 0
+      );
 
       return {
-        inProgress: Boolean(response?.success && response?.inProgress),
+        inProgress,
+        activeCount,
+        queuedCount,
         currentProgress: response?.currentProgress || null,
       };
     } catch (error) {
       console.log("Could not query background download state:", error);
-      return { inProgress: false, currentProgress: null };
+      return { inProgress: false, activeCount: 0, queuedCount: 0, currentProgress: null };
     }
+  }
+
+  function formatBackgroundDownloadStatus(state) {
+    const activeCount = Number(state?.activeCount || 0);
+    const queuedCount = Number(state?.queuedCount || 0);
+    if (queuedCount > 0) {
+      return `${activeCount} downloading, ${queuedCount} queued. Check the Downloads panel.`;
+    }
+    if (activeCount > 1) {
+      return `${activeCount} downloads in progress. Check the Downloads panel.`;
+    }
+    return "Download in progress. Check the Downloads panel.";
   }
 
   function showProgress(percentage, status, speed = "") {
@@ -578,6 +693,9 @@ document.addEventListener("DOMContentLoaded", () => {
     populateExtraDownloadOptions(videoInfo);
     // Ensure the download button is visible/enabled after a specific selection
     try { downloadBtn.classList.remove("hidden"); } catch {}
+    if (backToVideoListBtn) {
+      backToVideoListBtn.classList.toggle("hidden", multipleVideos.length <= 1);
+    }
     updateDownloadActionAvailability();
     cancelBtn.disabled = true;
     showStatus("Video info extracted. Ready to download.", "success");
@@ -645,6 +763,87 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Removed manual URL processing function - now handles auto-detection only
 
+  async function getActiveSourceTab() {
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      return tabs && tabs[0] ? tabs[0] : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function normalizeDownloadUrl(url) {
+    let normalizedUrl = url;
+    try {
+      if (normalizedUrl && normalizedUrl.startsWith("//")) {
+        normalizedUrl = "https:" + normalizedUrl;
+      }
+    } catch {}
+    return normalizedUrl;
+  }
+
+  async function sendDownloadVideoRequest({
+    videoInfo,
+    embedInfo = null,
+    downloadType = "video",
+    selectedQualityIndex = null,
+    selectedSubtitleTrack = null,
+    password = null,
+    sourceTab = null,
+  }) {
+    const resolvedTab = sourceTab !== undefined ? sourceTab : await getActiveSourceTab();
+    const rawUrl =
+      videoInfo?.embedUrl ||
+      videoInfo?.iframeSrc ||
+      videoInfo?.url ||
+      videoInfo?.pageUrl ||
+      embedInfo?.iframeSrc ||
+      embedInfo?.src ||
+      embedInfo?.pageUrl ||
+      null;
+    const normalizedUrl = normalizeDownloadUrl(rawUrl);
+
+    const embedHint = {
+      ...(embedInfo && typeof embedInfo === "object" ? embedInfo : {}),
+      iframeSrc:
+        videoInfo?.embedUrl ||
+        videoInfo?.iframeSrc ||
+        embedInfo?.iframeSrc ||
+        embedInfo?.src ||
+        null,
+      videoId:
+        videoInfo?.id ||
+        videoInfo?.videoId ||
+        embedInfo?.videoId ||
+        embedInfo?.vimeoId ||
+        null,
+      pageUrl:
+        videoInfo?.pageUrl ||
+        embedInfo?.pageUrl ||
+        resolvedTab?.url ||
+        null,
+      configUrl:
+        videoInfo?.config_url ||
+        videoInfo?.configUrl ||
+        embedInfo?.configUrl ||
+        embedInfo?.config_url ||
+        null,
+      tabId: embedInfo?.tabId || resolvedTab?.id || null,
+    };
+
+    return await sendRuntimeMessage({
+      action: "downloadVideo",
+      downloadType,
+      url: normalizedUrl,
+      password,
+      videoInfo,
+      embedInfo: embedHint,
+      targetTabId: resolvedTab?.id || null,
+      selectedQualityIndex,
+      selectedSubtitleTrack,
+    });
+  }
+
   async function startDownloadRequest({
     downloadType = "video",
     selectedQualityIndex = null,
@@ -670,44 +869,26 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     const password = passwordInput ? passwordInput.value : null;
-    const url =
-      currentVideoInfo?.embedUrl ||
-      currentVideoInfo?.iframeSrc ||
-      currentVideoInfo?.url ||
-      currentVideoInfo?.pageUrl;
-
-    let normalizedUrl = url;
-    try { if (normalizedUrl && normalizedUrl.startsWith('//')) normalizedUrl = 'https:' + normalizedUrl; } catch {}
 
     showStatus(statusLabel, "loading");
     downloadInProgress = true;
+    activeBatchSummary = null;
     updateDownloadActionAvailability();
     cancelBtn.disabled = false;
 
     try {
       console.log(`📤 Sending downloadVideo (${downloadType}) message to background`);
-      let sourceTab = null;
-      try {
-        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-        sourceTab = tabs && tabs[0] ? tabs[0] : null;
-      } catch (_) {}
-      const embedHint = {
-        iframeSrc: currentVideoInfo.embedUrl || currentVideoInfo.iframeSrc || null,
-        videoId: currentVideoInfo.id || currentVideoInfo.videoId || null,
-        pageUrl: currentVideoInfo.pageUrl || sourceTab?.url || null,
-        configUrl: currentVideoInfo.config_url || currentVideoInfo.configUrl || null,
-        tabId: sourceTab?.id || null,
-      };
-      const response = await chrome.runtime.sendMessage({
-        action: "downloadVideo",
-        downloadType,
-        url: normalizedUrl,
-        password: password,
+      const activeEmbed =
+        selectedVideoIndex !== null && multipleVideos[selectedVideoIndex]
+          ? multipleVideos[selectedVideoIndex]
+          : null;
+      const response = await sendDownloadVideoRequest({
         videoInfo: currentVideoInfo,
-        embedInfo: embedHint,
-        targetTabId: sourceTab?.id || null,
-        selectedQualityIndex: selectedQualityIndex,
-        selectedSubtitleTrack: selectedSubtitleTrack,
+        embedInfo: activeEmbed,
+        downloadType,
+        selectedQualityIndex,
+        selectedSubtitleTrack,
+        password,
       });
 
       console.log("📥 Received download response from background:", response);
@@ -735,6 +916,170 @@ document.addEventListener("DOMContentLoaded", () => {
       downloadInProgress = false;
       updateDownloadActionAvailability();
       showStatus(`Download Error: ${error.message}`, "error");
+    }
+  }
+
+  async function handleBatchDownload() {
+    if (!hasDownloadAccess) {
+      showStatus(
+        "No access available. If you've used your free trial, please purchase access and try again.",
+        "error"
+      );
+      updateDownloadActionAvailability();
+      return;
+    }
+
+    if (downloadInProgress || batchQueueInProgress) {
+      return;
+    }
+
+    const indices = Array.from(selectedVideoIndices)
+      .filter((idx) => Number.isInteger(idx) && multipleVideos[idx])
+      .sort((a, b) => a - b);
+
+    if (indices.length === 0) {
+      showStatus("Select at least one video to download.", "info");
+      return;
+    }
+
+    const total = indices.length;
+    const password = passwordInput ? passwordInput.value : null;
+    const sourceTab = await getActiveSourceTab();
+
+    batchQueueInProgress = true;
+    downloadInProgress = true;
+    activeBatchSummary = null;
+    updateDownloadActionAvailability();
+    if (getPlaylistBtn) getPlaylistBtn.disabled = true;
+
+    const resolvedItems = [];
+    const failures = [];
+
+    try {
+      setBatchProgress(0, `Preparing ${total} selected video${total === 1 ? "" : "s"}...`);
+
+      // Resolve getVideoInfo for each selected embed first (no Save As dialog yet)
+      // so the popup stays open until all items are ready to queue together.
+      for (let i = 0; i < indices.length; i += 1) {
+        const idx = indices[i];
+        const embed = multipleVideos[idx];
+        const fallbackLabel =
+          embed?.title ||
+          (embed?.videoId ? `Video ${embed.videoId}` : `Video ${idx + 1}`);
+        const stepPct = Math.round((i / total) * 60);
+        setBatchProgress(stepPct, `Resolving ${i + 1} of ${total}: ${fallbackLabel}...`);
+        showStatus(`Resolving ${i + 1} of ${total} videos...`, "loading");
+
+        try {
+          const videoInfo = await resolveVideoInfoForEmbed(embed);
+          resolvedItems.push({
+            embed,
+            videoInfo,
+            title: videoInfo?.title || fallbackLabel,
+          });
+        } catch (error) {
+          console.error(`❌ Failed to resolve video info for ${fallbackLabel}:`, error);
+          failures.push({
+            title: fallbackLabel,
+            error: error?.message || "Could not extract video information",
+          });
+        }
+      }
+
+      if (resolvedItems.length === 0) {
+        const firstError = failures[0]?.error || "Could not extract info for selected videos.";
+        batchQueueInProgress = false;
+        downloadInProgress = false;
+        setBatchProgress(0, firstError);
+        updateDownloadActionAvailability();
+        showStatus(firstError, "error");
+        return;
+      }
+
+      const queueTotal = resolvedItems.length;
+      setBatchProgress(60, `Queueing ${queueTotal} download${queueTotal === 1 ? "" : "s"}...`);
+      showStatus(`Queueing ${queueTotal} download${queueTotal === 1 ? "" : "s"}...`, "loading");
+
+      // Dispatch all downloadVideo requests together so background's queue owns them
+      // before any native Save As dialog steals popup focus.
+      let settledCount = 0;
+      const queuedIds = [];
+      const queueResults = await Promise.allSettled(
+        resolvedItems.map(async (item) => {
+          try {
+            const response = await sendDownloadVideoRequest({
+              videoInfo: item.videoInfo,
+              embedInfo: item.embed,
+              downloadType: "video",
+              selectedQualityIndex: null,
+              selectedSubtitleTrack: null,
+              password,
+              sourceTab,
+            });
+            return { item, response };
+          } finally {
+            settledCount += 1;
+            const pct = 60 + Math.round((settledCount / queueTotal) * 40);
+            setBatchProgress(pct, `Queued ${settledCount} of ${queueTotal}...`);
+          }
+        })
+      );
+
+      for (let i = 0; i < queueResults.length; i += 1) {
+        const result = queueResults[i];
+        const fallbackTitle = resolvedItems[i]?.title || `Video ${i + 1}`;
+        if (result.status === "fulfilled") {
+          const { item, response } = result.value;
+          if (response && response.success) {
+            if (response.downloadId) queuedIds.push(response.downloadId);
+          } else {
+            failures.push({
+              title: item?.title || fallbackTitle,
+              error: response?.error || "Failed to queue download",
+            });
+          }
+        } else {
+          failures.push({
+            title: fallbackTitle,
+            error: result.reason?.message || "Failed to queue download",
+          });
+        }
+      }
+
+      batchQueueInProgress = false;
+
+      if (queuedIds.length > 0) {
+        hasActiveDownload = true;
+        downloadInProgress = true;
+        try { lastDownloadId = queuedIds[queuedIds.length - 1] || null; } catch {}
+        updateShellVisibility();
+
+        const summary =
+          failures.length > 0
+            ? `Queued ${queuedIds.length} of ${total} downloads (${failures.length} failed: ${failures[0].title}). Check the Downloads panel.`
+            : `Queued ${queuedIds.length} download${queuedIds.length === 1 ? "" : "s"}. Check the Downloads panel.`;
+
+        activeBatchSummary = summary;
+        setBatchProgress(100, summary);
+        updateDownloadActionAvailability();
+        showStatus(summary, failures.length > 0 ? "warning" : "success");
+      } else {
+        hasActiveDownload = false;
+        downloadInProgress = false;
+        activeBatchSummary = null;
+        const firstError = failures[0]?.error || "Failed to queue selected downloads.";
+        setBatchProgress(0, firstError);
+        updateDownloadActionAvailability();
+        showStatus(firstError, "error");
+      }
+    } catch (error) {
+      console.error("❌ Error in handleBatchDownload:", error);
+      batchQueueInProgress = false;
+      downloadInProgress = hasActiveDownload;
+      updateDownloadActionAvailability();
+      showStatus(`Batch Download Error: ${error?.message || error}`, "error");
+    } finally {
+      if (getPlaylistBtn) getPlaylistBtn.disabled = false;
     }
   }
 
@@ -828,6 +1173,32 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Event Listeners
   downloadBtn.addEventListener("click", handleDownload);
+  if (downloadSelectedBtn) {
+    downloadSelectedBtn.addEventListener("click", handleBatchDownload);
+  }
+  if (selectAllVideosCheckbox) {
+    selectAllVideosCheckbox.addEventListener("change", () => {
+      if (downloadInProgress || batchQueueInProgress) return;
+      if (selectAllVideosCheckbox.checked) {
+        multipleVideos.forEach((_, idx) => selectedVideoIndices.add(idx));
+      } else {
+        selectedVideoIndices.clear();
+      }
+      updateMultiSelectionUI();
+    });
+  }
+  if (backToVideoListBtn) {
+    backToVideoListBtn.addEventListener("click", () => {
+      if (downloadInProgress || batchQueueInProgress) return;
+      if (multipleVideos.length > 1) {
+        showVideoSelection(multipleVideos);
+        showStatus(
+          `Found ${multipleVideos.length} videos - select one or more to download`,
+          "success"
+        );
+      }
+    });
+  }
   if (downloadAudioBtn) {
     downloadAudioBtn.addEventListener("click", handleDownloadAudio);
   }
@@ -877,7 +1248,8 @@ document.addEventListener("DOMContentLoaded", () => {
         // Minimal popup UI; actual progress in Download Manager
         cancelBtn.disabled = true;
         downloadBtn.disabled = true;
-        showStatus("Download in progress. Check the Downloads panel.", "loading");
+        updateMultiSelectionUI();
+        showStatus(formatBackgroundDownloadStatus(response), "loading");
       } else {
         // No download active, disable cancel button
         cancelBtn.disabled = true;
@@ -1016,6 +1388,8 @@ document.addEventListener("DOMContentLoaded", () => {
               "✅ Video info extracted successfully:",
               response.videoInfo
             );
+            multipleVideos = [];
+            selectedVideoIndices.clear();
             displayVideoInfo(response.videoInfo);
             passwordSection.classList.add("hidden");
             updateDownloadActionAvailability();
@@ -1052,11 +1426,13 @@ document.addEventListener("DOMContentLoaded", () => {
               multipleVideos = response.embeds;
               showVideoSelection(multipleVideos);
               showStatus(
-                `Found ${multipleVideos.length} videos - choose one to download`,
+                `Found ${multipleVideos.length} videos - select one or more to download`,
                 "success"
               );
             } else if (response.embedInfo) {
               // Single video found - use existing flow
+              multipleVideos = [];
+              selectedVideoIndices.clear();
               embedDetected.classList.remove("hidden");
               showStatus(`Ready to download embedded video`, "success");
 
@@ -1096,13 +1472,18 @@ document.addEventListener("DOMContentLoaded", () => {
     extraDownloadsSection?.classList.add("hidden");
     downloadAudioBtn?.classList.add("hidden");
     subtitleSection?.classList.add("hidden");
-    // Disable download until a video is explicitly selected
+    backToVideoListBtn?.classList.add("hidden");
+    // Disable single-video download until a specific video is opened
     downloadBtn.disabled = true;
     try { downloadBtn.classList.add("hidden"); } catch {}
     // Reset any prior selection/details
     currentVideoInfo = null;
     currentTextTracks = [];
     selectedVideoIndex = null;
+    selectedVideoIndices.clear();
+    if (!batchQueueInProgress) {
+      hideBatchProgress();
+    }
 
     // Show video selection section
     videoSelectionSection.classList.remove("hidden");
@@ -1110,44 +1491,109 @@ document.addEventListener("DOMContentLoaded", () => {
     // Clear previous video list
     videoList.innerHTML = "";
 
+    const toggleVideoChecked = (index) => {
+      if (downloadInProgress || batchQueueInProgress) return;
+      if (selectedVideoIndices.has(index)) {
+        selectedVideoIndices.delete(index);
+      } else {
+        selectedVideoIndices.add(index);
+      }
+      updateMultiSelectionUI();
+    };
+
+    const openSingleVideo = (video, index) => {
+      if (downloadInProgress || batchQueueInProgress) return;
+      videoList.querySelectorAll(".video-item").forEach((item) => {
+        item.classList.remove("selected");
+      });
+      const itemEl = videoList.querySelector(`.video-item[data-index="${index}"]`);
+      if (itemEl) itemEl.classList.add("selected");
+      selectedVideoIndex = index;
+      processSelectedVideo(video);
+    };
+
     // Create video items
     videos.forEach((video, index) => {
       const videoItem = document.createElement("div");
       videoItem.className = "video-item";
-      videoItem.dataset.index = index;
+      videoItem.dataset.index = String(index);
 
       const title = video.title || `Video ${index + 1}`;
       const videoId = video.videoId || "Unknown ID";
       const embedType = video.embedType || "iframe";
 
-      videoItem.innerHTML = `
-        <div class="video-item-content">
-          <div class="video-item-icon">🎥</div>
-          <div class="video-item-info">
-            <div class="video-item-title">${title}</div>
-            <div class="video-item-meta">ID: ${videoId} • Type: ${embedType}</div>
-          </div>
-          <div class="video-item-radio"></div>
-        </div>
-      `;
+      const contentEl = document.createElement("div");
+      contentEl.className = "video-item-content";
 
-      // Add click handler
+      const checkWrap = document.createElement("label");
+      checkWrap.className = "video-item-check-wrap";
+      checkWrap.addEventListener("click", (event) => {
+        event.stopPropagation();
+      });
+
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.className = "video-item-checkbox";
+      checkbox.setAttribute("aria-label", `Select ${title}`);
+      checkbox.addEventListener("change", () => {
+        if (downloadInProgress || batchQueueInProgress) {
+          checkbox.checked = selectedVideoIndices.has(index);
+          return;
+        }
+        if (checkbox.checked) {
+          selectedVideoIndices.add(index);
+        } else {
+          selectedVideoIndices.delete(index);
+        }
+        updateMultiSelectionUI();
+      });
+      checkWrap.appendChild(checkbox);
+
+      const infoEl = document.createElement("div");
+      infoEl.className = "video-item-info";
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "video-item-title";
+      titleEl.textContent = title;
+      titleEl.title = title;
+
+      const metaEl = document.createElement("div");
+      metaEl.className = "video-item-meta";
+      metaEl.textContent = `ID: ${videoId} • Type: ${embedType}`;
+
+      infoEl.appendChild(titleEl);
+      infoEl.appendChild(metaEl);
+
+      const singleBtn = document.createElement("button");
+      singleBtn.type = "button";
+      singleBtn.className = "video-item-single-btn";
+      singleBtn.textContent = "Options";
+      singleBtn.title = "Choose quality, audio, or subtitles for this video";
+      singleBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openSingleVideo(video, index);
+      });
+
+      contentEl.appendChild(checkWrap);
+      contentEl.appendChild(infoEl);
+      contentEl.appendChild(singleBtn);
+      videoItem.appendChild(contentEl);
+
+      // Clicking a row opens the single-video view when no checkboxes are checked,
+      // or toggles that row's checkbox once multi-selection has started.
       videoItem.addEventListener("click", () => {
-        // Remove selection from other items
-        videoList.querySelectorAll(".video-item").forEach((item) => {
-          item.classList.remove("selected");
-        });
-
-        // Select this item
-        videoItem.classList.add("selected");
-        selectedVideoIndex = index;
-
-        // Process the selected video
-        processSelectedVideo(video);
+        if (downloadInProgress || batchQueueInProgress) return;
+        if (selectedVideoIndices.size > 0) {
+          toggleVideoChecked(index);
+          return;
+        }
+        openSingleVideo(video, index);
       });
 
       videoList.appendChild(videoItem);
     });
+
+    updateMultiSelectionUI();
   }
 
   function processSelectedVideo(selectedVideo) {
@@ -1162,14 +1608,6 @@ document.addEventListener("DOMContentLoaded", () => {
       "loading"
     );
 
-    // Process the video through the existing flow
-    // We'll simulate the same structure as a single video response
-    const simulatedResponse = {
-      success: true,
-      embedInfo: selectedVideo,
-      // videoInfo will be fetched separately
-    };
-
     // Re-show embed detected for consistency
     embedDetected.classList.remove("hidden");
 
@@ -1177,24 +1615,34 @@ document.addEventListener("DOMContentLoaded", () => {
     getVideoInfoForEmbed(selectedVideo);
   }
 
+  async function resolveVideoInfoForEmbed(embedInfo) {
+    const response = await sendRuntimeMessage({
+      action: "getVideoInfo",
+      url: embedInfo.iframeSrc,
+      videoId: embedInfo.videoId,
+      embedInfo: embedInfo,
+    });
+
+    if (response && response.success && response.videoInfo) {
+      return response.videoInfo;
+    }
+
+    throw new Error(response?.error || "Error getting video information");
+  }
+
   async function getVideoInfoForEmbed(embedInfo) {
     try {
-      const response = await chrome.runtime.sendMessage({
-        action: "getVideoInfo",
-        url: embedInfo.iframeSrc,
-        videoId: embedInfo.videoId,
-        embedInfo: embedInfo,
-      });
-
-      if (response && response.success && response.videoInfo) {
-        displayVideoInfo(response.videoInfo);
-        showStatus("Ready to download selected video", "success");
-      } else {
-        showStatus("Error getting video information", "error");
-      }
+      const videoInfo = await resolveVideoInfoForEmbed(embedInfo);
+      displayVideoInfo(videoInfo);
+      showStatus("Ready to download selected video", "success");
     } catch (error) {
       console.error("❌ Error getting video info for embed:", error);
-      showStatus(`Error: ${error.message}`, "error");
+      showStatus(
+        error?.message && error.message !== "Error getting video information"
+          ? `Error: ${error.message}`
+          : "Error getting video information",
+        "error"
+      );
     }
   }
 
@@ -1210,6 +1658,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   async function checkDownloadState() {
+    if (batchQueueInProgress) return;
     const backgroundState = await queryBackgroundDownloadState();
     hasActiveDownload = Boolean(backgroundState?.inProgress);
     downloadInProgress = hasActiveDownload;
@@ -1218,11 +1667,16 @@ document.addEventListener("DOMContentLoaded", () => {
     if (hasActiveDownload) {
       cancelBtn.disabled = true;
       downloadBtn.disabled = true;
-      showStatus("Download in progress. Check the Downloads panel.", "loading");
+      updateMultiSelectionUI();
+      showStatus(
+        activeBatchSummary || formatBackgroundDownloadStatus(backgroundState),
+        "loading"
+      );
       return;
     }
 
     console.log("🧹 Clearing stale download state");
+    activeBatchSummary = null;
     hideProgress();
 
     if (hasDownloadAccess) {
@@ -1294,11 +1748,49 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
-      if (hasDownloadAccess && !downloadInProgress && currentVideoInfo) {
+      if (hasDownloadAccess && !downloadInProgress && (currentVideoInfo || multipleVideos.length > 0)) {
         updateDownloadActionAvailability();
       }
     });
   } catch {}
+
+  async function handleTerminalBackgroundEvent({ statusText, statusType, resetDelayMs }) {
+    if (batchQueueInProgress) {
+      return;
+    }
+
+    // Brief pause so background handleDownloadCompletion finishes updating/promoting queue items.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    if (batchQueueInProgress) return;
+
+    const backgroundState = await queryBackgroundDownloadState();
+    if (backgroundState.inProgress) {
+      hasActiveDownload = true;
+      downloadInProgress = true;
+      updateShellVisibility();
+      updateDownloadActionAvailability();
+      showStatus(formatBackgroundDownloadStatus(backgroundState), "loading");
+      return;
+    }
+
+    downloadInProgress = false;
+    hasActiveDownload = false;
+    activeBatchSummary = null;
+    lastDownloadId = null;
+    updateShellVisibility();
+    showStatus(statusText, statusType);
+    updateDownloadActionAvailability();
+    cancelBtn.disabled = true;
+    try { getPlaylistBtn?.classList.remove("hidden"); } catch {}
+    setTimeout(() => {
+      if (downloadInProgress || batchQueueInProgress) return;
+      if (hasDownloadAccess) {
+        checkCurrentTabForVideo();
+      } else {
+        showStatus("Please sign in or purchase access to continue.", "info");
+      }
+    }, resetDelayMs);
+  }
 
   // Listen for progress updates from background script
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1310,65 +1802,41 @@ document.addEventListener("DOMContentLoaded", () => {
         hasActiveDownload = true;
         downloadInProgress = true;
         updateShellVisibility();
-        showStatus("Download in progress. Check the Downloads panel.", "loading");
+        if (!batchQueueInProgress) {
+          showStatus(
+            activeBatchSummary || "Download in progress. Check the Downloads panel.",
+            "loading"
+          );
+        }
         break;
       case "DOWNLOAD_COMPLETE":
-        downloadInProgress = false;
-        hasActiveDownload = false;
-        lastDownloadId = null;
-        updateShellVisibility();
-        showStatus(message.status || "Download completed!", "success");
-        updateDownloadActionAvailability();
-        cancelBtn.disabled = true;
-        try { getPlaylistBtn?.classList.remove("hidden"); } catch {}
-        setTimeout(() => {
-          if (hasDownloadAccess) {
-            checkCurrentTabForVideo();
-          } else {
-            showStatus("Please sign in or purchase access to continue.", "info");
-          }
-        }, 1500);
+        void handleTerminalBackgroundEvent({
+          statusText: message.status || "Download completed!",
+          statusType: "success",
+          resetDelayMs: 1500,
+        });
         break;
       case "DOWNLOAD_ERROR":
-        downloadInProgress = false;
-        hasActiveDownload = false;
-        lastDownloadId = null;
-        updateShellVisibility();
-        showStatus(message.error || "Download failed", "error");
-        // Reset to initial state after showing error briefly
-        setTimeout(() => {
-          if (hasDownloadAccess) {
-            checkCurrentTabForVideo();
-          } else {
-            showStatus("Please sign in or purchase access to continue.", "info");
-          }
-        }, 3000);
+        void handleTerminalBackgroundEvent({
+          statusText: message.error || "Download failed",
+          statusType: "error",
+          resetDelayMs: 3000,
+        });
         break;
       case "DOWNLOAD_CANCELLED":
         console.log("✅ Download cancelled, resetting UI");
-        downloadInProgress = false;
-        hasActiveDownload = false;
-        lastDownloadId = null;
-        updateShellVisibility();
-        showStatus("Download cancelled", "warning");
-        updateDownloadActionAvailability();
-        cancelBtn.disabled = true;
-        try { getPlaylistBtn?.classList.remove("hidden"); } catch {}
-        // Reset to initial state after showing cancellation message briefly
-        setTimeout(() => {
-          if (hasDownloadAccess) {
-            checkCurrentTabForVideo();
-          } else {
-            showStatus("Please sign in or purchase access to continue.", "info");
-          }
-        }, 2000);
+        void handleTerminalBackgroundEvent({
+          statusText: "Download cancelled",
+          statusType: "warning",
+          resetDelayMs: 2000,
+        });
         break;
     }
   });
 
   // Force re-scan for playlist and populate selection
   async function handleGetPlaylist() {
-    if (downloadInProgress) return;
+    if (downloadInProgress || batchQueueInProgress) return;
     showStatus("Scanning page for playlist...", "loading");
     try {
       const response = await chrome.runtime.sendMessage({ action: "findVimeoEmbed" });
@@ -1376,8 +1844,10 @@ document.addEventListener("DOMContentLoaded", () => {
         if (response.multipleEmbeds && response.embeds) {
           multipleVideos = response.embeds;
           showVideoSelection(multipleVideos);
-          showStatus(`Found ${multipleVideos.length} videos - choose one to download`, "success");
+          showStatus(`Found ${multipleVideos.length} videos - select one or more to download`, "success");
         } else if (response.embedInfo) {
+          multipleVideos = [];
+          selectedVideoIndices.clear();
           embedDetected.classList.remove("hidden");
           showStatus("Embedded video detected. Processing...", "loading");
           try { await getVideoInfoForEmbed(response.embedInfo); } catch (_) {}
