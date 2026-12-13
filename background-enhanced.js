@@ -12381,6 +12381,34 @@ async function findVimeoEmbed() {
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   console.log(" Background received message:", request);
 
+  // Offscreen asks us to save a blob URL it owns, always showing the native Save dialog.
+  if (request?.type === "FASTSTREAM_SAVE_AS") {
+    if (sender?.id !== chrome.runtime.id || typeof request.url !== "string" || !/^blob:chrome-extension:\/\//i.test(request.url)) {
+      sendResponse({ success: false, error: "Invalid save request" });
+      return;
+    }
+    const fileName = typeof request.fileName === "string" && request.fileName.trim() ? request.fileName.trim() : undefined;
+    if (fileName) {
+      __lastOffscreenSuggestedName = fileName;
+      __lastOffscreenSuggestedAt = Date.now();
+    }
+    const startSaveAs = (name, allowRetry) => {
+      chrome.downloads.download({ url: request.url, filename: name, saveAs: true }, (chromeDownloadId) => {
+        const errorMessage = chrome.runtime.lastError?.message || (chromeDownloadId == null ? "Download failed" : null);
+        if (!errorMessage) {
+          sendResponse({ success: true, chromeDownloadId });
+        } else if (allowRetry && name && /filename/i.test(errorMessage)) {
+          startSaveAs(undefined, false);
+        } else {
+          // A user-cancelled dialog must not trigger the offscreen fallback (second prompt).
+          sendResponse({ success: false, error: errorMessage, fallback: !/cancel/i.test(errorMessage) });
+        }
+      });
+    };
+    startSaveAs(fileName, true);
+    return true;
+  }
+
   // These are fire-and-forget messages from the offscreen document or self.
   // We don't send a response, so we don't return true.
   const fireAndForgetTypes = [

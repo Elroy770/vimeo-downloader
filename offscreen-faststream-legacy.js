@@ -228,20 +228,35 @@ const parseMpdData = (mpdData) => {
   }
 };
 
-const downloadBlob = (blob, fileName, notificationName = fileName) => {
-  const blobUrl = URL.createObjectURL(blob);
+const clickDownloadAnchor = (blobUrl, fileName) => {
   const a = document.createElement("a");
   a.href = blobUrl;
   a.download = fileName;
   document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+};
+
+const downloadBlob = async (blob, fileName, notificationName = fileName) => {
+  const blobUrl = URL.createObjectURL(blob);
   // Notify background that a Save As dialog is about to show so it can keep the offscreen alive
   try {
     chrome.runtime
       .sendMessage({ type: "FASTSTREAM_DOWNLOAD_WILL_PROMPT", fileName })
       .catch(() => {});
   } catch (_) {}
-  a.click();
-  document.body.removeChild(a);
+  // Offscreen documents can't use chrome.downloads, so ask the background to open the
+  // native Save dialog (Finder on macOS). Fall back to an <a download> click.
+  let useAnchorFallback = true;
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: "FASTSTREAM_SAVE_AS",
+      url: blobUrl,
+      fileName,
+    });
+    useAnchorFallback = !res?.success && res?.fallback !== false;
+  } catch (_) {}
+  if (useAnchorFallback) clickDownloadAnchor(blobUrl, fileName);
   // Inform background the user clicked; extend the hold window if implemented
   try {
     chrome.runtime
