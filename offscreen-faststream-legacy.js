@@ -1385,35 +1385,8 @@ async function processSegmentsWithFastStream(
 
     // Handle different result types
     if (outputBlob.videoBlob || outputBlob.audioBlob) {
-      const baseFileName = fileName.replace(/\.(webm|mkv|avi|ts|mp4)$/i, "");
-      let totalSize = 0;
-      let firstSaveResult = null;
-
-      if (outputBlob.videoBlob && outputBlob.videoBlob instanceof Blob) {
-        const videoFileName = `${baseFileName}_video.mp4`;
-        firstSaveResult = await downloadBlob(outputBlob.videoBlob, videoFileName, videoFileName, { requestId: options?.requestId });
-        totalSize += outputBlob.videoBlob.size;
-        debugLog(`🔍 Downloaded video file: ${videoFileName}`);
-      }
-
-      if (outputBlob.audioBlob && outputBlob.audioBlob instanceof Blob && !firstSaveResult?.cancelled) {
-        const audioExtension = outputBlob.audioBlob.type.includes("webm")
-          ? "webm"
-          : "mp4";
-        const audioFileName = `${baseFileName}_audio.${audioExtension}`;
-        const audioSaveResult = await downloadBlob(outputBlob.audioBlob, audioFileName, audioFileName, { requestId: options?.requestId });
-        if (!firstSaveResult) firstSaveResult = audioSaveResult;
-        totalSize += outputBlob.audioBlob.size;
-        debugLog(`🔍 Downloaded audio file: ${audioFileName}`);
-      }
-
-      return {
-        fileName: `${baseFileName}_video.mp4 + ${baseFileName}_audio.mp4`,
-        size: totalSize,
-        success: Boolean(firstSaveResult?.success),
-        chromeDownloadId: firstSaveResult?.chromeDownloadId ?? null,
-        cancelled: Boolean(firstSaveResult?.cancelled),
-      };
+      // Saving separate files would open a second Save dialog; fail instead.
+      throw new Error("Could not merge video and audio into a single file. Please try again or choose a different quality.");
     } else {
       const saveResult = await downloadBlob(outputBlob, outputFileName, outputFileName, { requestId: options?.requestId });
       debugLog(`🔍 ✅ Download initiated for ${outputFileName}`);
@@ -1476,34 +1449,8 @@ async function processAVSegmentsWithFastStream(
       let totalSize = 0;
 
       if (result.videoBlob || result.audioBlob) {
-        debugLog("🔍 DASH A/V: Downloading separate video and audio files");
-        let firstSaveResult = null;
-
-        if (result.videoBlob && result.videoBlob instanceof Blob) {
-          const videoFileName = `${baseFileName}_video.mp4`;
-          debugLog(`🔍 DASH A/V: Creating video download URL for ${result.videoBlob.size} bytes...`);
-          firstSaveResult = await downloadBlob(result.videoBlob, videoFileName, videoFileName, { requestId: options?.requestId });
-          totalSize += result.videoBlob.size;
-          debugLog(`🔍 DASH A/V: Downloaded video file: ${videoFileName}`);
-        }
-
-        if (result.audioBlob && result.audioBlob instanceof Blob && !firstSaveResult?.cancelled) {
-          const audioExtension = result.audioBlob.type.includes("webm") ? "webm" : "mp4";
-          const audioFileName = `${baseFileName}_audio.${audioExtension}`;
-          debugLog(`🔍 DASH A/V: Creating audio download URL for ${result.audioBlob.size} bytes (${result.audioBlob.type})...`);
-          const audioSaveResult = await downloadBlob(result.audioBlob, audioFileName, audioFileName, { requestId: options?.requestId });
-          if (!firstSaveResult) firstSaveResult = audioSaveResult;
-          totalSize += result.audioBlob.size;
-          debugLog(`🔍 DASH A/V: Downloaded audio file: ${audioFileName}`);
-        }
-
-        return {
-          fileName: `${baseFileName}_video.mp4 + ${baseFileName}_audio.mp4`,
-          size: totalSize,
-          success: Boolean(firstSaveResult?.success),
-          chromeDownloadId: firstSaveResult?.chromeDownloadId ?? null,
-          cancelled: Boolean(firstSaveResult?.cancelled),
-        };
+        // Saving separate files would open a second Save dialog; fail instead.
+        throw new Error("Could not merge video and audio into a single file. Please try again or choose a different quality.");
       } else {
         const dashExt = result.type?.includes("webm") ? ".webm" : ".mp4";
         const dashOutputFileName = baseFileName + dashExt;
