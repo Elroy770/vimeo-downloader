@@ -762,71 +762,33 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       return Array.from(results);
     }
 
-    function createSegment(label, title, radius, padding) {
-      const seg = document.createElement('button');
-      seg.type = 'button';
-      seg.textContent = label;
-      seg.title = title;
-      seg.style.cssText = [
-        `padding:${padding}`,'margin:0','font-size:12px','font-weight:600','line-height:1',
-        `background:${ACCENT}`,'color:#fff','border:none',`border-radius:${radius}`,'cursor:pointer',
-        'transition:transform .1s ease','user-select:none','pointer-events:auto',
-      ].join(';');
-      seg.onmousedown = () => (seg.style.transform = 'scale(0.98)');
-      seg.onmouseup = () => (seg.style.transform = 'scale(1)');
-      return seg;
-    }
-
-    // Split pill: the main segment keeps the one-click video download, the caret opens the format menu.
     function createButton() {
-      const wrap = document.createElement('div');
-      wrap.id = BTN_ID + '-' + Math.random().toString(36).slice(2, 7);
-      wrap.setAttribute('dir', 'ltr');
-      wrap.style.cssText = [
-        'position:absolute','top:10px','right:10px','z-index:2147483647','display:inline-flex','align-items:stretch',
-        'direction:ltr','border-radius:6px','box-shadow:0 2px 8px rgba(0,0,0,.35)','opacity:0.92','transition:opacity .2s ease',
-        'pointer-events:auto',
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = BTN_ID + '-' + Math.random().toString(36).slice(2, 7);
+      btn.setAttribute('dir', 'ltr');
+      btn.textContent = 'Download';
+      btn.title = 'Download options';
+      btn.setAttribute('aria-haspopup', 'menu');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.style.cssText = [
+        'position:absolute','top:10px','right:10px','z-index:2147483647','padding:6px 10px','margin:0',
+        'font-size:12px','font-weight:600','line-height:1','direction:ltr',
+        `background:${ACCENT}`,'color:#fff','border:none','border-radius:6px','box-shadow:0 2px 8px rgba(0,0,0,.35)',
+        'cursor:pointer','opacity:0.92','transition:opacity .2s ease, transform .1s ease',
+        'user-select:none','pointer-events:auto',
       ].join(';');
-      wrap.onmouseenter = () => (wrap.style.opacity = '1');
-      wrap.onmouseleave = () => (wrap.style.opacity = '0.92');
-
-      const btn = createSegment('Download', 'Download this video', '6px 0 0 6px', '6px 10px');
-      const caret = createSegment('', 'More download options', '0 6px 6px 0', '6px 7px');
-      caret.style.borderLeft = '1px solid rgba(255,255,255,.45)';
-      caret.style.display = 'inline-flex';
-      caret.style.alignItems = 'center';
-      caret.setAttribute('aria-haspopup', 'menu');
-      caret.setAttribute('aria-expanded', 'false');
-      caret.setAttribute('aria-label', 'More download options');
-      try {
-        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-        svg.setAttribute('viewBox', '0 0 10 6');
-        svg.setAttribute('width', '10');
-        svg.setAttribute('height', '6');
-        svg.setAttribute('aria-hidden', 'true');
-        svg.style.display = 'block';
-        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        path.setAttribute('d', 'M1 1l4 4 4-4');
-        path.setAttribute('fill', 'none');
-        path.setAttribute('stroke', 'currentColor');
-        path.setAttribute('stroke-width', '1.6');
-        path.setAttribute('stroke-linecap', 'round');
-        path.setAttribute('stroke-linejoin', 'round');
-        svg.appendChild(path);
-        caret.appendChild(svg);
-      } catch { caret.textContent = '\u25BE'; }
-
-      wrap.appendChild(btn);
-      wrap.appendChild(caret);
-      return { wrap, btn, caret };
+      btn.onmouseenter = () => (btn.style.opacity = '1');
+      btn.onmouseleave = () => (btn.style.opacity = '0.92');
+      btn.onmousedown = () => (btn.style.transform = 'scale(0.98)');
+      btn.onmouseup = () => (btn.style.transform = 'scale(1)');
+      return btn;
     }
 
     /* ---- Overlay format menu ---- */
     const MENU_ID = 'vimeo-inline-download-menu';
     const MENU_STYLE_ID = MENU_ID + '-style';
-    const FOLDER_NAME_KEY = 'saveFolderName';
     const Formats = globalThis.VDDownloadOptions || null;
-    let __saveFolderName = null;
     let __openMenu = null;
 
     function sendRuntimeMessage(message) {
@@ -834,17 +796,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         try {
           chrome.runtime.sendMessage(message, (resp) => { void chrome.runtime.lastError; resolve(resp); });
         } catch { resolve(null); }
-      });
-    }
-
-    function readSaveFolderName() {
-      return new Promise((resolve) => {
-        try {
-          chrome.storage.local.get([FOLDER_NAME_KEY], (data) => {
-            __saveFolderName = (data && data[FOLDER_NAME_KEY]) || null;
-            resolve(__saveFolderName);
-          });
-        } catch { resolve(__saveFolderName); }
       });
     }
 
@@ -858,12 +809,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         .vd-ovl-menu [hidden]{display:none !important;}
         .vd-ovl-item{display:block;width:100%;margin:0;padding:8px 10px;border:0;border-radius:6px;background:transparent;color:inherit;font-size:13px;font-weight:500;line-height:1.3;text-align:left;cursor:pointer;}
         .vd-ovl-item:hover,.vd-ovl-item:focus-visible{background:color-mix(in srgb, ${ACCENT} 18%, transparent);outline:none;}
-        .vd-ovl-sep{height:1px;margin:6px 4px;background:rgba(0,0,0,.1);}
         .vd-ovl-note{padding:4px 10px;font-size:12px;color:#666;}
-        .vd-ovl-hint{padding:2px 10px 4px;font-size:12px;color:#b06000;}
         .vd-ovl-row{display:flex;align-items:center;gap:8px;padding:4px 10px;font-size:12px;color:#555;}
         .vd-ovl-select{flex:1;min-width:0;margin:0;padding:4px 6px;border:1px solid #ccc;border-radius:4px;background:#fff;color:#1a1a1a;font-size:12px;}
-        .vd-ovl-folder-name{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:600;color:#1a1a1a;}
       `;
       (document.head || document.documentElement).appendChild(style);
     }
@@ -941,43 +889,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       subtitleRow.hidden = true;
       const subtitleItem = addItem('Download Subtitles', () => run('subtitles'));
       subtitleItem.hidden = true;
-      const extrasNote = addEl('vd-ovl-note', 'Checking audio & subtitles\u2026');
-
-      addEl('vd-ovl-sep');
-      const folderRow = addEl('vd-ovl-row');
-      folderRow.appendChild(document.createTextNode('Save to'));
-      const folderName = document.createElement('span');
-      folderName.className = 'vd-ovl-folder-name';
-      folderName.setAttribute('dir', 'auto');
-      folderName.textContent = __saveFolderName || 'Ask every time';
-      folderRow.appendChild(folderName);
-      const folderHint = addEl('vd-ovl-hint');
-      folderHint.hidden = true;
-      addItem('Choose folder\u2026', () => {
-        closeMenu();
-        sendRuntimeMessage({ action: 'openChooseFolderWindow' });
-      });
+      const extrasNote = addEl('vd-ovl-note', 'Checking formats\u2026');
 
       const reposition = () => {
-        if (!ctx.wrap.isConnected) { closeMenu(); return; }
-        try { positionMenu(menu, ctx.wrap); } catch {}
-      };
-      const refreshFolder = async () => {
-        const name = await readSaveFolderName();
-        if (__openMenu?.menu !== menu) return;
-        folderName.textContent = name || 'Ask every time';
-        folderName.title = name || 'Ask every time';
-        folderHint.hidden = true;
-        if (name) {
-          // The folder permission can only be re-granted from an extension page, not from here.
-          const status = await sendRuntimeMessage({ action: 'getSaveFolderStatus' });
-          if (__openMenu?.menu !== menu) return;
-          if (status?.folderName === name && status.writable === false) {
-            folderHint.textContent = 'Chrome will ask where to save until you choose this folder again.';
-            folderHint.hidden = false;
-          }
-        }
-        reposition();
+        if (!ctx.btn.isConnected) { closeMenu(); return; }
+        try { positionMenu(menu, ctx.btn); } catch {}
       };
 
       const stop = (ev) => ev.stopPropagation();
@@ -986,7 +902,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       }
       const onPointerDown = (ev) => {
         const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
-        if (path.includes(menu) || path.includes(ctx.wrap)) return;
+        if (path.includes(menu) || path.includes(ctx.btn)) return;
+        if (ev.target && (menu.contains(ev.target) || ctx.btn.contains(ev.target))) return;
         closeMenu();
       };
       const onKeyDown = (ev) => {
@@ -994,7 +911,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         ev.stopPropagation();
         ev.preventDefault();
         closeMenu();
-        try { ctx.caret.focus({ preventScroll: true }); } catch {}
+        try { ctx.btn.focus({ preventScroll: true }); } catch {}
       };
       const onViewportChange = (ev) => {
         if (ev?.type === 'scroll' && ev.target instanceof Node && menu.contains(ev.target)) return;
@@ -1008,8 +925,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
       __openMenu = {
         menu,
-        owner: ctx.wrap,
-        refreshFolder,
+        owner: ctx.btn,
         cleanup: () => {
           document.removeEventListener('pointerdown', onPointerDown, true);
           document.removeEventListener('keydown', onKeyDown, true);
@@ -1017,18 +933,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           window.removeEventListener('resize', onViewportChange);
           window.removeEventListener('scroll', onViewportChange, true);
           try { menu.remove(); } catch {}
-          try { ctx.caret.setAttribute('aria-expanded', 'false'); } catch {}
+          try { ctx.btn.setAttribute('aria-expanded', 'false'); } catch {}
         },
       };
 
       // In fullscreen only the fullscreen element's subtree is rendered, so host the menu there when possible.
       const fs = document.fullscreenElement;
-      const host = (fs && !(fs instanceof HTMLVideoElement) && fs.contains(ctx.wrap)) ? fs : (document.body || document.documentElement);
+      const host = (fs && !(fs instanceof HTMLVideoElement) && fs.contains(ctx.btn)) ? fs : (document.body || document.documentElement);
       host.appendChild(menu);
-      ctx.caret.setAttribute('aria-expanded', 'true');
+      ctx.btn.setAttribute('aria-expanded', 'true');
       reposition();
       if (focusFirst) { try { menu.querySelector('.vd-ovl-item')?.focus({ preventScroll: true }); } catch {} }
-      refreshFolder();
 
       targetPromise.then((target) => {
         if (__openMenu?.menu !== menu) return;
@@ -1037,7 +952,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         tracks = Formats ? Formats.getSubtitleTracks(info) : [];
         audioItem.hidden = !showAudio;
         if (tracks.length === 1) {
-          const label = tracks[0].label || tracks[0].lang || '';
+          const rawLabel = tracks[0].label || tracks[0].lang || '';
+          const label = rawLabel ? Formats.formatSubtitleTrackLabel(tracks[0], 0) : '';
           subtitleItem.textContent = label ? `Download Subtitles (${label})` : 'Download Subtitles';
           subtitleItem.hidden = false;
         } else if (tracks.length > 1) {
@@ -1067,12 +983,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       try { if (globalThis.globalDownloadManager) globalThis.globalDownloadManager.show(); else chrome.runtime.sendMessage({ action: 'openDownloadManager' }); } catch {}
     }
 
-    // Shared by the one-click button and the menu items; getTarget lets the menu reuse its already-started lookup.
+    // Called by the menu items; getTarget lets the menu reuse its already-started lookup.
     async function startOverlayDownload(ctx, getTarget, { downloadType = 'video', selectedSubtitleTrack = null } = {}) {
-      const { btn, caret } = ctx;
+      const { btn } = ctx;
       if (btn.disabled) return;
       const prev = btn.textContent;
-      btn.disabled = true; caret.disabled = true; btn.textContent = 'Starting...';
+      btn.disabled = true; btn.textContent = 'Starting...';
       try {
         showDownloadManager();
         const target = await getTarget();
@@ -1089,7 +1005,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           source: 'overlay',
         });
       } catch {} finally {
-        try { btn.disabled = false; caret.disabled = false; btn.textContent = prev || 'Download'; } catch {}
+        try { btn.disabled = false; btn.textContent = prev || 'Download'; } catch {}
       }
     }
 
@@ -1319,24 +1235,19 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (container instanceof HTMLVideoElement || container instanceof HTMLIFrameElement) container = container.parentElement || document.body;
       if (container.querySelector(`[id^='${BTN_ID}']`)) { hasInjected.add(container); return; }
 
-      const { wrap, btn, caret } = createButton();
+      const btn = createButton();
       const localEmbed = findLocalEmbedForContainer(container);
-      const ctx = { wrap, btn, caret, container, localEmbed };
+      const ctx = { btn, container, localEmbed };
 
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation(); ev.preventDefault();
-        closeMenu();
-        startOverlayDownload(ctx, () => resolveTarget(container, localEmbed), { downloadType: 'video' });
-      }, { capture: true });
-
-      caret.addEventListener('click', (ev) => {
-        ev.stopPropagation(); ev.preventDefault();
-        if (__openMenu?.owner === wrap) { closeMenu(); return; }
+        if (btn.disabled) return;
+        if (__openMenu?.owner === btn) { closeMenu(); return; }
         // detail === 0 means keyboard activation: move focus into the menu.
         openMenu(ctx, { focusFirst: ev.detail === 0 });
       }, { capture: true });
 
-      container.appendChild(wrap);
+      container.appendChild(btn);
       hasInjected.add(container);
     }
 
@@ -1385,10 +1296,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           __vimeoIsActivated = !!changes.isActivated.newValue;
           if (__vimeoIsActivated) { try { scanAndAttach(document); } catch {} }
           else removeOverlayButtons(document);
-        }
-        if (area === 'local' && U.has(changes, FOLDER_NAME_KEY)) {
-          __saveFolderName = changes[FOLDER_NAME_KEY].newValue || null;
-          try { __openMenu?.refreshFolder(); } catch {}
         }
       });
     } catch {}
