@@ -434,6 +434,9 @@ export function createTrialReservationTracker({
     }
     const execution = executions.get(key);
     if (!execution || execution.state === 'done') return { ok: true, skipped: true };
+    if (outcome === 'saved_direct') {
+      return finalize(key, execution, 'commit', 'download_succeeded');
+    }
     if (outcome === 'saved') {
       const numericId = Number(chromeDownloadId);
       if (Number.isInteger(numericId) && numericId > 0) {

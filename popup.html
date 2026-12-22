@@ -34,6 +34,40 @@
       <div id="activationSection" class="activation-section hidden"></div>
 
       <div id="mainContent" class="hidden" style="margin-top: 20px">
+        <div id="destinationSection" class="destination-section">
+          <div class="destination-row">
+            <div class="destination-info">
+              <span class="destination-label">Save to:</span>
+              <span
+                id="destinationFolderDisplay"
+                class="destination-value"
+                title="Browser default Save As prompt"
+              >Default (Save As prompt)</span>
+            </div>
+            <div class="destination-actions">
+              <button id="chooseDestinationBtn" class="destination-btn" type="button">
+                Choose Folder...
+              </button>
+              <button
+                id="reauthDestinationBtn"
+                class="destination-btn destination-btn-warn hidden"
+                type="button"
+              >
+                Grant Access
+              </button>
+              <button
+                id="clearDestinationBtn"
+                class="destination-btn destination-btn-subtle hidden"
+                type="button"
+                title="Reset to browser Save As prompt"
+              >
+                Reset
+              </button>
+            </div>
+          </div>
+          <div id="destinationStatusHint" class="destination-hint hidden"></div>
+        </div>
+
         <div id="embedDetected" class="embed-detected hidden">
           <div class="embed-notice">
             <span class="embed-icon">&#x1F3A5;</span>
@@ -45,21 +79,35 @@
           <div class="selection-header">
             <span class="selection-icon">&#x1F3AC;</span>
             <span class="selection-text"
-              >Multiple videos found — click one for quality options or check multiple to download:</span
+              >Multiple videos found — select Video, Audio, and/or Subtitles for each item, or click Options:</span
             >
           </div>
           <div id="videoSelectionToolbar" class="video-selection-toolbar">
-            <label class="select-all-label" for="selectAllVideosCheckbox">
-              <input
-                type="checkbox"
-                id="selectAllVideosCheckbox"
-                class="select-all-checkbox"
-              />
-              <span>Select all</span>
-            </label>
-            <span id="selectedVideosCount" class="selected-videos-count"
-              >0 selected</span
-            >
+            <div class="video-selection-toolbar-top">
+              <label class="select-all-label" for="selectAllVideosCheckbox">
+                <input
+                  type="checkbox"
+                  id="selectAllVideosCheckbox"
+                  class="select-all-checkbox"
+                />
+                <span>Select all</span>
+              </label>
+              <span id="selectedVideosCount" class="selected-videos-count"
+                >0 selected</span
+              >
+            </div>
+            <div class="video-selection-bulk-types">
+              <span class="bulk-types-label">All:</span>
+              <button type="button" id="bulkToggleVideoBtn" class="bulk-type-pill" data-type="video">
+                Video
+              </button>
+              <button type="button" id="bulkToggleAudioBtn" class="bulk-type-pill" data-type="audio">
+                Audio
+              </button>
+              <button type="button" id="bulkToggleSubtitlesBtn" class="bulk-type-pill" data-type="subtitles">
+                Subtitles
+              </button>
+            </div>
           </div>
           <div id="videoList" class="video-list">
             <!-- Video selection items will be populated here -->
@@ -81,7 +129,7 @@
             disabled
           >
             <span id="downloadSelectedBtnText" class="btn-text"
-              >Download selected (0)</span
+              >Download Selected (0)</span
             >
             <span class="btn-icon">&darr;</span>
           </button>
@@ -143,37 +191,67 @@
           </div>
         </div>
 
-        <div id="qualitySection" class="quality-section hidden">
-          <label for="qualitySelect">Choose Quality:</label>
-          <select id="qualitySelect" class="quality-select">
-            <option value="">Loading qualities...</option>
-          </select>
+        <div id="singleDownloadOptions" class="single-download-options hidden">
+          <div class="single-options-header">Download Options</div>
+
+          <label class="single-option-row" for="singleTypeVideoCheckbox">
+            <input
+              type="checkbox"
+              id="singleTypeVideoCheckbox"
+              class="single-option-checkbox"
+              checked
+            />
+            <span class="single-option-label">Video</span>
+            <span class="single-option-badge">MP4</span>
+          </label>
+
+          <div id="qualitySection" class="quality-section hidden">
+            <label for="qualitySelect">Video Quality:</label>
+            <select id="qualitySelect" class="quality-select">
+              <option value="">Loading qualities...</option>
+            </select>
+          </div>
+
+          <label
+            id="singleAudioOptionRow"
+            class="single-option-row hidden"
+            for="singleTypeAudioCheckbox"
+          >
+            <input
+              type="checkbox"
+              id="singleTypeAudioCheckbox"
+              class="single-option-checkbox"
+            />
+            <span class="single-option-label">Audio only</span>
+            <span class="single-option-badge">M4A</span>
+          </label>
+
+          <div id="subtitleSection" class="subtitle-section hidden">
+            <label
+              class="single-option-row single-option-row-inline"
+              for="singleTypeSubtitlesCheckbox"
+            >
+              <input
+                type="checkbox"
+                id="singleTypeSubtitlesCheckbox"
+                class="single-option-checkbox"
+              />
+              <span class="single-option-label" id="singleSubtitlesLabel">Subtitles</span>
+              <span class="single-option-badge">VTT</span>
+            </label>
+            <div id="subtitleSelectRow" class="subtitle-select-row hidden">
+              <label for="subtitleSelect">Subtitle Track:</label>
+              <select id="subtitleSelect" class="quality-select">
+                <option value="">Loading subtitles...</option>
+              </select>
+            </div>
+          </div>
         </div>
 
         <button id="downloadBtn" class="download-btn" disabled>
           <span class="btn-text">Download Video</span>
           <span class="btn-icon">&darr;</span>
         </button>
-
-        <div id="extraDownloadsSection" class="extra-downloads-section hidden">
-          <button id="downloadAudioBtn" class="download-btn secondary-download-btn hidden" disabled>
-            <span class="btn-text">Download Audio Only (M4A)</span>
-            <span class="btn-icon">&darr;</span>
-          </button>
-
-          <div id="subtitleSection" class="subtitle-section hidden">
-            <div id="subtitleSelectRow" class="subtitle-select-row hidden">
-              <label for="subtitleSelect">Subtitles:</label>
-              <select id="subtitleSelect" class="quality-select">
-                <option value="">Loading subtitles...</option>
-              </select>
-            </div>
-            <button id="downloadSubtitlesBtn" class="download-btn secondary-download-btn" disabled>
-              <span class="btn-text">Download Subtitles</span>
-              <span class="btn-icon">&darr;</span>
-            </button>
-          </div>
-        </div>
 
         <div id="progress" class="progress-container hidden">
           <div class="progress-bar">
@@ -217,6 +295,7 @@
     </div>
 
     <script type="module" src="auth.js"></script>
+    <script type="module" src="destination-storage.js"></script>
     <script src="download-options.js"></script>
     <script defer src="popup-enhanced.js"></script>
 </body>

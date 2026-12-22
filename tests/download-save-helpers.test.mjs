@@ -16,21 +16,28 @@ import {
   shouldFallbackOffscreenSave,
   markSavePromptShown,
   hasSavePromptBeenShown,
+  markSavedToDestination,
+  hasSavedToDestination,
+  buildIndexedFilenameCandidate,
 } from "../download-save-helpers.js";
 
-test("sanitizeFileName never returns empty or dot-only stems for non-ASCII or punctuation titles", () => {
-  assert.equal(sanitizeFileName("Lesson 01: Intro!"), "lesson_01_intro");
-  assert.equal(sanitizeFileName("日本語のビデオ"), "untitled_video");
-  assert.equal(sanitizeFileName("שיעור ראשון", "subtitles"), "subtitles");
+test("sanitizeFileName keeps readable titles in any language and strips only unsafe characters", () => {
+  assert.equal(sanitizeFileName("Lesson 01: Intro!"), "Lesson 01 - Intro!");
+  assert.equal(sanitizeFileName("12/11/2026 - 2514964 - ציון סופי"), "12-11-2026 - 2514964 - ציון סופי");
+  assert.equal(sanitizeFileName("שיעור ראשון", "subtitles"), "שיעור ראשון");
+  assert.equal(sanitizeFileName('a<b>c"d?e*f|g'), "abcdef-g");
+  assert.equal(sanitizeFileName("\u202bכותרת\u202c."), "כותרת");
+  assert.equal(sanitizeFileName("CON"), "_CON");
+  assert.equal(sanitizeFileName("x".repeat(300)).length, 150);
   assert.equal(sanitizeFileName("---___---"), "untitled_video");
   assert.equal(sanitizeFileName(""), "Untitled_Video");
 });
 
 test("sanitizeDownloadFilename preserves valid extensions and guarantees a safe stem", () => {
-  assert.equal(sanitizeDownloadFilename("My Course Video.mp4", ".mp4"), "my_course_video.mp4");
-  assert.equal(sanitizeDownloadFilename("שיעור.mp4", ".mp4"), "untitled_video.mp4");
-  assert.equal(sanitizeDownloadFilename("שיעור.m4a", ".m4a"), "untitled_audio.m4a");
-  assert.equal(sanitizeDownloadFilename("שיעור.vtt", ".vtt"), "subtitles.vtt");
+  assert.equal(sanitizeDownloadFilename("My Course Video.mp4", ".mp4"), "My Course Video.mp4");
+  assert.equal(sanitizeDownloadFilename("שיעור.m4a", ".m4a"), "שיעור.m4a");
+  assert.equal(sanitizeDownloadFilename("שיעור.he.vtt", ".vtt"), "שיעור.he.vtt");
+  assert.equal(sanitizeDownloadFilename("?*.vtt", ".vtt"), "subtitles.vtt");
   assert.equal(sanitizeDownloadFilename("/tmp/evil/path/audio_track.m4a", ".mp4"), "audio_track.m4a");
   assert.equal(sanitizeDownloadFilename(".mp4", ".mp4"), "untitled_video.mp4");
 });
@@ -141,13 +148,13 @@ test("resolveSuggestedFilename keeps subtitles/audio extensions and blocks stale
   assert.equal(pendingAudio.filename, "podcast_episode.m4a");
   assert.equal(pendingAudio.usedOffscreenHint, false);
 
-  // Non-ASCII title in registry never yields ".mp4"
+  // Non-ASCII title in registry is kept and gets the audio extension, never ".mp4"
   const nonAscii = resolveSuggestedFilename({
     downloadItem: { url: "https://cdn.example.com/video.mp4", filename: "" },
     registryTitle: "שלום עולם",
     registryDownloadType: "audio",
   });
-  assert.equal(nonAscii.filename, "untitled_audio.m4a");
+  assert.equal(nonAscii.filename, "שלום עולם.m4a");
 });
 
 test("shouldFallbackOffscreenSave prevents double Save dialogs after cancel or ambiguous channel errors", () => {
@@ -173,4 +180,69 @@ test("save prompt guard propagates via shared downloadContext across fallback at
   markSavePromptShown(opts1);
   assert.equal(hasSavePromptBeenShown(opts1), true);
   assert.equal(hasSavePromptBeenShown(opts2), true);
+});
+
+test("destination save guard propagates via shared downloadContext", () => {
+  const ctx = {};
+  const opts1 = { downloadContext: ctx };
+  const opts2 = { downloadContext: ctx };
+  assert.equal(hasSavedToDestination(opts1), false);
+  markSavedToDestination(opts1, { fileName: "lesson.mp4", directoryName: "Videos" });
+  assert.equal(hasSavedToDestination(opts1), true);
+  assert.equal(hasSavedToDestination(opts2), true);
+});
+
+test("buildIndexedFilenameCandidate generates collision-safe filenames", () => {
+  assert.equal(buildIndexedFilenameCandidate("lesson_01.mp4", 0), "lesson_01.mp4");
+  assert.equal(buildIndexedFilenameCandidate("lesson_01.mp4", 1), "lesson_01 (1).mp4");
+  assert.equal(buildIndexedFilenameCandidate("lesson_01.m4a", 2, ".m4a"), "lesson_01 (2).m4a");
+  assert.equal(buildIndexedFilenameCandidate("subtitles_en.vtt", 3, ".vtt"), "subtitles_en (3).vtt");
+});
+
+test("VDDownloadOptions.buildBatchDownloadPlan expands mixed and multi-type selections cleanly", async () => {
+  await import("../download-options.js");
+  const { buildBatchDownloadPlan } = globalThis.VDDownloadOptions;
+
+  const videoA = {
+    title: "Video A",
+    hlsUrl: "https://cdn.example.com/a.m3u8",
+    hasAudio: true,
+    textTracks: [{ lang: "en", label: "English", url: "https://cdn.example.com/a_en.vtt", isDefault: true }],
+  };
+  const videoB = {
+    title: "Video B",
+    hlsUrl: "https://cdn.example.com/b.m3u8",
+    hasAudio: true,
+    textTracks: [],
+  };
+  const videoC = {
+    title: "Video C",
+    hlsUrl: "https://cdn.example.com/c.m3u8",
+    hasAudio: false,
+    textTracks: [{ lang: "es", label: "Spanish", url: "https://cdn.example.com/c_es.vtt" }],
+  };
+
+  const plan = buildBatchDownloadPlan([
+    { index: 0, videoInfo: videoA, types: { video: true, audio: true, subtitles: true }, selectedQualityIndex: 1 },
+    { index: 1, videoInfo: videoB, types: { video: false, audio: true, subtitles: true } },
+    { index: 2, videoInfo: videoC, types: { video: true, audio: false, subtitles: true } },
+  ]);
+
+  assert.equal(plan.items.length, 6);
+  assert.deepEqual(
+    plan.items.map((i) => `${i.videoInfo.title}:${i.downloadType}`),
+    [
+      "Video A:video",
+      "Video A:audio",
+      "Video A:subtitles",
+      "Video B:audio",
+      "Video C:video",
+      "Video C:subtitles",
+    ]
+  );
+  assert.equal(plan.items[0].selectedQualityIndex, 1);
+  assert.equal(plan.items[2].selectedSubtitleTrack.lang, "en");
+  assert.equal(plan.items[5].selectedSubtitleTrack.lang, "es");
+  assert.equal(plan.failures.length, 1);
+  assert.equal(plan.failures[0].title, "Video B (Subtitles)");
 });

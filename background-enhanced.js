@@ -158,7 +158,10 @@ import {
   resolveSuggestedFilename,
   markSavePromptShown,
   hasSavePromptBeenShown,
+  markSavedToDestination,
+  hasSavedToDestination,
 } from "./download-save-helpers.js";
+import { hasCustomDownloadDestination } from "./destination-storage.js";
 
 // Ensure auth messages (auth/check, etc) are handled even if popup opens before any download starts.
 try {
@@ -293,7 +296,9 @@ const pendingChromeDownloads = new Map();
 // Ignore accidental early cancels for overlay-launched jobs
 const overlayCancelLockouts = new Map(); // id -> expiry epoch ms
 
-const maxConcurrentDownloads = 3;
+// One at a time: parallel jobs fight for bandwidth/CPU and the single offscreen muxer, so a
+// sequential queue finishes the first files sooner and the whole batch no slower.
+const maxConcurrentDownloads = 1;
 const downloadTaskRegistry = new DownloadTaskRegistry({ maxConcurrent: maxConcurrentDownloads });
 observeTrialEarlyRelease(downloadTaskRegistry);
 // Stops Chrome from shutting the worker down mid-download (see sw-keepalive.js).
@@ -1541,9 +1546,15 @@ async function buildDownloadManagerSnapshot() {
     const id = String(entry.id);
     const stored = normalized.get(id) || {};
     const progressInfo = entry.progress || {};
+    const baseTitle = stored.filename || entry.videoInfo?.videoInfo?.title || entry.videoInfo?.title || entry.videoInfo?.filename || 'Video';
+    const dType = entry.videoInfo?.downloadType;
+    const typeSuffix = dType === 'audio' ? ' (Audio)' : dType === 'subtitles' ? ' (Subtitles)' : '';
+    const labeledName = (typeSuffix && !String(baseTitle).includes(typeSuffix) && !/\.(m4a|vtt|srt)$/i.test(String(baseTitle)))
+      ? `${baseTitle}${typeSuffix}`
+      : baseTitle;
     normalized.set(id, {
       id,
-      filename: stored.filename || entry.videoInfo?.title || entry.videoInfo?.filename || 'Video',
+      filename: labeledName,
       downloaded: stored.downloaded || progressInfo.downloaded || 0,
       total: stored.total || progressInfo.total || 0,
       progress: Math.max(stored.progress || 0, progressInfo.percentage || 0),
@@ -1559,13 +1570,20 @@ async function buildDownloadManagerSnapshot() {
     ? downloadTaskRegistry.getQueuedEntries()
     : [];
 
+  const formatQueuedLabel = (entry) => {
+    const base = entry.videoInfo?.videoInfo?.title || entry.videoInfo?.title || entry.videoInfo?.filename || 'Video';
+    const dType = entry.videoInfo?.downloadType;
+    const suffix = dType === 'audio' ? ' (Audio)' : dType === 'subtitles' ? ' (Subtitles)' : '';
+    return suffix && !String(base).includes(suffix) ? `${base}${suffix}` : base;
+  };
+
   queuedEntries.forEach((entry) => {
     if (!entry) return;
     const id = String(entry.id);
     if (normalized.has(id)) return;
     normalized.set(id, {
       id,
-      filename: entry.videoInfo?.title || entry.videoInfo?.filename || 'Video',
+      filename: formatQueuedLabel(entry),
       downloaded: 0,
       total: 0,
       progress: 0,
@@ -1580,7 +1598,7 @@ async function buildDownloadManagerSnapshot() {
   const activeDownloads = Array.from(normalized.values());
   const queueItems = queuedEntries.map((entry) => ({
     id: String(entry.id),
-    filename: entry.videoInfo?.title || entry.videoInfo?.filename || 'Video',
+    filename: formatQueuedLabel(entry),
     status: entry.status || 'Queued',
     queuedAt: entry.queueTimestamp || entry.lastUpdate || Date.now(),
   }));
@@ -1662,7 +1680,12 @@ async function startQueuedDownload(entry) {
         downloadType,
         selectedSubtitleTrack,
       });
-      return { success: true, id: entry.id, title: videoInfo?.title || payload?.videoInfo?.title || 'Vimeo download' };
+      return {
+        success: true,
+        id: entry.id,
+        title: videoInfo?.title || payload?.videoInfo?.title || 'Vimeo download',
+        savedToDirectory: Boolean(context?._savedToDestination),
+      };
     } catch (error) {
       const msg = (error?.message || '').toLowerCase();
       const isAbort = (
@@ -1736,6 +1759,19 @@ async function handleDownloadCompletion(downloadId, result) {
         } catch (_) {}
       }
     } else {
+      const savedToDirectory = Boolean(result?.savedToDirectory || getContextById(downloadId)?._savedToDestination);
+      if (savedToDirectory) {
+        try {
+          const access = trialAccessByDownloadId.get(String(downloadId));
+          if (access) {
+            trialAccessByDownloadId.delete(String(downloadId));
+            const appId = 'fs:' + String(downloadId);
+            if (trialReservationTracker.linkAccess(access, appId)) {
+              void trialReservationTracker.settleApp(appId, 'saved_direct');
+            }
+          }
+        } catch (_) {}
+      }
       downloadTaskRegistry.markCompleted(downloadId);
       try {
         boundUtils.sendProgressUpdate(100, 'Completed', '', {
@@ -3535,6 +3571,13 @@ function scheduleOffscreenIdleClose() {
 
 async function closeOffscreenDocument() {
   resetOffscreenIdleTimer();
+  // Keep offscreen alive while a custom FileSystemDirectoryHandle destination is configured
+  // so the origin retains active readwrite permission across downloads.
+  try {
+    if (await hasCustomDownloadDestination()) {
+      return;
+    }
+  } catch (_) {}
   // Do not close if we are within an active Save As hold period
   if (offscreenPreventCloseUntil && Date.now() < offscreenPreventCloseUntil) {
     // Re-schedule to check again when the hold would expire
@@ -4161,6 +4204,116 @@ async function awaitOffscreenChromeDownloadIfPresent(response, activeId, fileNam
   return true;
 }
 
+async function sendOffscreenDestinationSave(payload, options = {}) {
+  await createFastStreamOffscreenDocument();
+  const requestId = payload.requestId || uuidv4();
+  const forcedDownloadId = options?.downloadId != null ? String(options.downloadId) : null;
+  const queueDownloadId = options?.queueDownloadId != null
+    ? String(options.queueDownloadId)
+    : forcedDownloadId;
+  const abortSignal = options?.abortSignal || null;
+  let offscreenInfo = null;
+
+  const isCancelled = () => (
+    Boolean(abortSignal?.aborted) ||
+    (queueDownloadId != null && __dmCancelledIds.has(queueDownloadId))
+  );
+
+  if (isCancelled()) {
+    throw new Error("Download cancelled by user");
+  }
+
+  try {
+    return await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        chrome.runtime.onMessage.removeListener(responseListener);
+        clearInterval(cancelCheck);
+        reject(new Error("Offscreen destination save timed out"));
+      }, 600000);
+
+      const cancelCheck = setInterval(() => {
+        if (isCancelled()) {
+          clearTimeout(timeout);
+          clearInterval(cancelCheck);
+          chrome.runtime.onMessage.removeListener(responseListener);
+          if (offscreenInfo) requestOffscreenCancellation(offscreenInfo);
+          reject(new Error("Download cancelled by user"));
+        }
+      }, 300);
+
+      const responseListener = (message) => {
+        if (message?.type === "SAVE_TO_DESTINATION_RESPONSE" && message.requestId === requestId) {
+          clearTimeout(timeout);
+          clearInterval(cancelCheck);
+          chrome.runtime.onMessage.removeListener(responseListener);
+          if (message.success) {
+            resolve(message);
+          } else {
+            const err = new Error(message.error?.message || "Failed to write to destination folder");
+            if (message.error?.code) err.code = message.error.code;
+            if (message.error?.httpStatus) err.httpStatus = message.error.httpStatus;
+            if (message.cancelled) err.name = "AbortError";
+            reject(err);
+          }
+        }
+      };
+
+      chrome.runtime.onMessage.addListener(responseListener);
+      offscreenInfo = registerOffscreenRequest({
+        requestId,
+        aliases: [queueDownloadId, forcedDownloadId].filter((id) => id != null),
+        metadata: { type: "destination-save", fileName: payload.fileName },
+      });
+
+      chrome.runtime.sendMessage({ ...payload, requestId }).catch((err) => {
+        clearTimeout(timeout);
+        clearInterval(cancelCheck);
+        chrome.runtime.onMessage.removeListener(responseListener);
+        reject(err || new Error("Failed to reach offscreen document"));
+      });
+    });
+  } finally {
+    if (offscreenInfo) unregisterOffscreenRequest(offscreenInfo);
+  }
+}
+
+async function saveUrlToDestinationFolder(url, fileName, defaultExt, options = {}) {
+  const requestId = uuidv4();
+  return await sendOffscreenDestinationSave(
+    {
+      type: "SAVE_URL_TO_DESTINATION",
+      requestId,
+      url,
+      fileName,
+      defaultExt,
+    },
+    options
+  );
+}
+
+async function saveBlobToDestinationFolder(blob, fileName, defaultExt, options = {}) {
+  const requestId = uuidv4();
+  const blobKey = `dest_blob_${requestId}`;
+  await set(blobKey, blob);
+  try {
+    return await sendOffscreenDestinationSave(
+      {
+        type: "SAVE_IDB_BLOB_TO_DESTINATION",
+        requestId,
+        blobKey,
+        fileName,
+        defaultExt,
+      },
+      options
+    );
+  } catch (err) {
+    try {
+      await remove(blobKey);
+    } catch (_) {}
+    throw err;
+  }
+}
+
 // Browser-compatible download function
 async function downloadFile(url, fileName, options = {}) {
   console.log(` Starting direct download from: ${url}`);
@@ -4195,9 +4348,46 @@ async function downloadFile(url, fileName, options = {}) {
       ? safeFileName
       : sanitizeDownloadFilename(safeFileName, finalExt);
 
+    const useCustomDestination = await hasCustomDownloadDestination();
+    if (useCustomDestination) {
+      const dmKey = forcedDownloadId || queueDownloadId || `dest_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      try { __downloadIdToName.set(dmKey, resolvedFileName || 'Video'); } catch (_) {}
+      const destUtils = createBoundUtils({ ...options, queueDownloadId: dmKey }, { filename: resolvedFileName, downloadId: dmKey });
+      destUtils.sendProgressUpdate(5, `Saving to selected folder...`, "", {
+        downloadId: dmKey,
+        filename: resolvedFileName,
+        downloaded: 0,
+        total: 0,
+      });
+      try {
+        const destResult = await saveUrlToDestinationFolder(targetUrl, resolvedFileName, finalExt, {
+          ...options,
+          queueDownloadId: dmKey,
+        });
+        const finalSavedName = destResult?.fileName || resolvedFileName;
+        try { __downloadIdToName.set(dmKey, finalSavedName); } catch (_) {}
+        markSavedToDestination(options, destResult);
+        destUtils.sendProgressUpdate(100, "Completed", "", {
+          downloadId: dmKey,
+          filename: finalSavedName,
+          downloaded: destResult?.bytesWritten || 0,
+          total: destResult?.bytesWritten || 0,
+          awaitingUserInteraction: false,
+        });
+        destUtils.sendProgressToContentScript(finalSavedName, destResult?.bytesWritten || 0, destResult?.bytesWritten || 0, 100, "Completed", { awaitingUserInteraction: false });
+        destUtils.sendDownloadComplete(`Download completed: ${finalSavedName}`);
+        return;
+      } catch (destErr) {
+        if (isUserCancelledError(destErr) || abortSignal?.aborted || destErr?.code === "DESTINATION_PERMISSION_REQUIRED") {
+          throw destErr;
+        }
+        console.warn(" Offscreen direct fetch to destination failed, trying SW blob fallback:", destErr?.message || destErr);
+      }
+    }
+
     // First, try to download directly from the validated URL using Chrome's download API.
     const ALWAYS_USE_BLOB_FOR_DIRECT = false;
-    if (!ALWAYS_USE_BLOB_FOR_DIRECT) try {
+    if (!useCustomDestination && !ALWAYS_USE_BLOB_FOR_DIRECT) try {
       registerPendingSaveName(targetUrl, resolvedFileName);
       if (forcedDownloadId) {
         try { __downloadIdToName.set(forcedDownloadId, resolvedFileName); } catch (_) {}
@@ -4529,7 +4719,7 @@ async function downloadFile(url, fileName, options = {}) {
     );
 
     // Avoid turning huge videos into base64 data: URLs in the service worker.
-    if (blobSize > 32 * 1024 * 1024) {
+    if (!useCustomDestination && blobSize > 32 * 1024 * 1024) {
       throw new Error('Direct download could not start for large file');
     }
 
@@ -4571,6 +4761,32 @@ async function saveBlobViaChromeDownloads(blob, fileName, options = {}) {
     const blobSize = blob?.size || 0;
     const fallbackDmKey = forcedDownloadId || `blob_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const fallbackUtils = createBoundUtils({ ...options, queueDownloadId: fallbackDmKey }, { filename: safeFileName, downloadId: fallbackDmKey });
+
+    if (await hasCustomDownloadDestination()) {
+      fallbackUtils.sendProgressUpdate(85, "Saving to selected folder...", "", {
+        downloadId: fallbackDmKey,
+        filename: safeFileName,
+        downloaded: blobSize,
+        total: blobSize,
+      });
+      const destResult = await saveBlobToDestinationFolder(blob, safeFileName, defaultExt, {
+        ...options,
+        queueDownloadId: fallbackDmKey,
+      });
+      const finalSavedName = destResult?.fileName || safeFileName;
+      try { __downloadIdToName.set(fallbackDmKey, finalSavedName); } catch (_) {}
+      markSavedToDestination(options, destResult);
+      fallbackUtils.sendProgressUpdate(100, "Completed", "", {
+        downloadId: fallbackDmKey,
+        filename: finalSavedName,
+        downloaded: blobSize,
+        total: blobSize,
+        awaitingUserInteraction: false,
+      });
+      fallbackUtils.sendProgressToContentScript(finalSavedName, blobSize, blobSize, 100, "Completed", { awaitingUserInteraction: false });
+      fallbackUtils.sendDownloadComplete(`Download completed: ${finalSavedName}`);
+      return;
+    }
 
     fallbackUtils.sendProgressUpdate(75, "Converting file for download...", "", {
       downloadId: fallbackDmKey,
@@ -5247,6 +5463,15 @@ async function downloadHLSSeparateAVSegments(
       }
 
       console.log(" Download initiated by offscreen document");
+      if (response.savedToDirectory) {
+        markSavedToDestination(options, {
+          fileName: response.savedFileName || fileName,
+          directoryName: response.directoryName || null,
+        });
+        if (response.savedFileName) {
+          try { __downloadIdToName.set(String(hlsDownloadId), response.savedFileName); } catch (_) {}
+        }
+      }
       await awaitOffscreenChromeDownloadIfPresent(
         response,
         hlsDownloadId,
@@ -5783,6 +6008,15 @@ async function downloadHLSSegments(segments, fileName, totalDuration = null, opt
       }
 
       console.log(" Download initiated by offscreen document");
+      if (response.savedToDirectory) {
+        markSavedToDestination(options, {
+          fileName: response.savedFileName || fileName,
+          directoryName: response.directoryName || null,
+        });
+        if (response.savedFileName) {
+          try { __downloadIdToName.set(String(hlsDownloadId), response.savedFileName); } catch (_) {}
+        }
+      }
       await awaitOffscreenChromeDownloadIfPresent(
         response,
         hlsDownloadId,
@@ -7702,6 +7936,11 @@ async function downloadVimeoVideo(
 
   const markDownloadPhase = (status, percentage = 0) => {
     if (!queueDownloadId) return;
+    const baseTitle = videoInfo?.title || "Vimeo download";
+    const typeLabel =
+      downloadType === 'audio' ? ' (Audio)' : downloadType === 'subtitles' ? ' (Subtitles)' : '';
+    const displayTitle =
+      typeLabel && !String(baseTitle).includes(typeLabel) ? `${baseTitle}${typeLabel}` : baseTitle;
     try {
       downloadTaskRegistry.updateProgress(queueDownloadId, {
         percentage,
@@ -7711,7 +7950,7 @@ async function downloadVimeoVideo(
     try {
       sendProgressUpdate(percentage, status, "", {
         downloadId: queueDownloadId,
-        filename: videoInfo?.title || "Vimeo download",
+        filename: displayTitle,
       });
     } catch (_) {}
   };
@@ -10697,6 +10936,16 @@ async function downloadProgressiveAudioOnly(url, fileName, options = {}) {
       throw new Error("Audio download failed to initiate");
     }
 
+    if (response.savedToDirectory) {
+      markSavedToDestination(options, {
+        fileName: response.savedFileName || fileName,
+        directoryName: response.directoryName || null,
+      });
+      if (response.savedFileName) {
+        try { __downloadIdToName.set(String(audioDownloadId), response.savedFileName); } catch (_) {}
+      }
+    }
+
     await awaitOffscreenChromeDownloadIfPresent(
       response,
       audioDownloadId,
@@ -10829,12 +11078,15 @@ async function downloadSubtitlesTrack(videoInfo, selectedSubtitleTrack = null, o
   }
 
   const baseTitle = sanitizeFileName(videoInfo?.title || "Subtitles", "subtitles");
-  const langTagRaw = String(chosenTrack.lang || chosenTrack.label || "").trim();
-  const langTag = langTagRaw ? sanitizeFileName(langTagRaw, "") : "";
-  const safeLangTag = langTag && langTag !== "untitled_video" ? langTag : "";
+  // "he-x-autogen" -> "he": short language suffix so players match Title.he.vtt to Title.mp4.
+  const langTagRaw = String(chosenTrack.lang || "")
+    .trim()
+    .replace(/-x-.*$/i, "")
+    .replace(/[^\p{L}\p{N}-]/gu, "");
+  const safeLangTag = langTagRaw.slice(0, 16);
   const ext = /\.srt(?:$|[?#])/i.test(trackUrl) ? ".srt" : ".vtt";
   const fileName = sanitizeDownloadFilename(
-    `${baseTitle}${safeLangTag ? `_${safeLangTag}` : ""}${ext}`,
+    `${baseTitle}${safeLangTag ? `.${safeLangTag}` : ""}${ext}`,
     ext
   );
 
@@ -12851,6 +13103,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     "MERGE_SEPARATE_AV_RESPONSE",
     "MERGE_COMPLETE",
     "MERGE_PROGRESS",
+    "SAVE_TO_DESTINATION_RESPONSE",
     "FASTSTREAM_OFFSCREEN_READY",
     "OFFSCREEN_ERROR",
     "DEBUG_MESSAGE",
@@ -12931,6 +13184,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     "cancelDownload",
     "checkDownloadStatus",
     "getAuthStatus",
+    "ensureOffscreenForDestination",
   ]);
 
   // Actions that should be blocked unless the user is entitled OR has trial remaining.
@@ -12979,6 +13233,16 @@ function handleRequest(request, sender, sendResponse) {
         }
       })();
       break;
+    case "ensureOffscreenForDestination":
+      (async () => {
+        try {
+          await createFastStreamOffscreenDocument();
+          sendResponse?.({ success: true });
+        } catch (error) {
+          sendResponse?.({ success: false, error: error?.message || String(error) });
+        }
+      })();
+      return true;
     case "update/check":
       (async () => {
         try {
@@ -13582,8 +13846,18 @@ function handleRequest(request, sender, sendResponse) {
             context.downloaded = Math.max(0, Math.min(totalSegments, estimatedMergedSegments));
             context.total = totalSegments;
             context.unit = 'segments';
-          } else if (typeof request?.unit === 'string' && request.unit.trim().length > 0) {
-            context.unit = request.unit.trim();
+          } else {
+            const rawDownloaded = Number(request?.downloaded);
+            const rawTotal = Number(request?.total);
+            if (Number.isFinite(rawDownloaded) && rawDownloaded >= 0) {
+              context.downloaded = rawDownloaded;
+            }
+            if (Number.isFinite(rawTotal) && rawTotal >= 0) {
+              context.total = rawTotal;
+            }
+            if (typeof request?.unit === 'string' && request.unit.trim().length > 0) {
+              context.unit = request.unit.trim();
+            }
           }
 
           sendProgressUpdate(normalizedPercentage, statusMessage, '', context);

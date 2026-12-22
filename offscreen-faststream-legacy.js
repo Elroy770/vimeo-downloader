@@ -16,7 +16,17 @@ import {
 import {
   sanitizeDownloadFilename,
   shouldFallbackOffscreenSave,
+  isManifestLikeUrl,
+  isValidMediaContentType,
+  looksLikeTextOrManifestBytes,
 } from "./download-save-helpers.js";
+import {
+  getSavedDestinationHandle,
+  getDestinationStatus,
+  queryDestinationPermission,
+  reserveUniqueFileHandle,
+  writeBlobToDestinationDirectory,
+} from "./destination-storage.js";
 
 console.log("🚀 FastStream Offscreen script starting...");
 
@@ -249,8 +259,41 @@ const downloadBlob = async (blob, fileName, notificationName = fileName, options
     ? ".m4a"
     : /\.webm$/i.test(String(fileName || ""))
       ? ".webm"
-      : ".mp4";
+      : /\.srt$/i.test(String(fileName || ""))
+        ? ".srt"
+        : /\.vtt$/i.test(String(fileName || ""))
+          ? ".vtt"
+          : ".mp4";
   const safeFileName = sanitizeDownloadFilename(fileName, defaultExt);
+
+  // If the user selected a custom destination folder, write directly there without Save As prompts.
+  const destHandle = await getSavedDestinationHandle();
+  if (destHandle) {
+    const saved = await writeBlobToDestinationDirectory(
+      destHandle,
+      blob,
+      safeFileName,
+      defaultExt
+    );
+    try {
+      chrome.runtime
+        .sendMessage({
+          type: "DOWNLOAD_COMPLETE_NOTIFICATION",
+          fileName: saved.fileName || notificationName || safeFileName,
+          savedToDirectory: true,
+        })
+        .catch(() => {});
+    } catch (_) {}
+    return {
+      success: true,
+      chromeDownloadId: null,
+      cancelled: false,
+      savedToDirectory: true,
+      directoryName: saved.directoryName,
+      fileName: saved.fileName,
+    };
+  }
+
   const blobUrl = URL.createObjectURL(blob);
   // Notify background that a Save As dialog is about to show so it can keep the offscreen alive
   try {
@@ -1940,6 +1983,9 @@ async function mergeSegmentsWithFastStream(request) {
           requestId: requestId,
           downloadInitiated: Boolean(result?.success),
           chromeDownloadId: result?.chromeDownloadId ?? null,
+          savedToDirectory: Boolean(result?.savedToDirectory),
+          savedFileName: result?.fileName || null,
+          directoryName: result?.directoryName || null,
           splitIntoMultipleParts: false,
           totalParts: 1,
           successfulParts: 1,
@@ -2047,6 +2093,9 @@ async function mergeSeparateAVSegmentsWithFastStream(request) {
           requestId: requestId,
           downloadInitiated: Boolean(result?.success),
           chromeDownloadId: result?.chromeDownloadId ?? null,
+          savedToDirectory: Boolean(result?.savedToDirectory),
+          savedFileName: result?.fileName || null,
+          directoryName: result?.directoryName || null,
           splitIntoMultipleParts: false,
           totalParts: 1,
           successfulParts: 1,
@@ -2074,6 +2123,222 @@ async function mergeSeparateAVSegmentsWithFastStream(request) {
   }
 }
 
+const activeDestinationTransfers = new Map();
+
+async function saveIdbBlobToDestination(request) {
+  const { requestId, blobKey, fileName, defaultExt = ".mp4" } = request;
+  try {
+    const destHandle = await getSavedDestinationHandle();
+    if (!destHandle) {
+      throw new Error("No destination folder selected");
+    }
+    const blob = await idbGet(blobKey);
+    if (!(blob instanceof Blob) || blob.size <= 0) {
+      throw new Error("Missing or empty download payload");
+    }
+    const saved = await writeBlobToDestinationDirectory(
+      destHandle,
+      blob,
+      fileName,
+      defaultExt
+    );
+    chrome.runtime
+      .sendMessage({
+        type: "SAVE_TO_DESTINATION_RESPONSE",
+        requestId,
+        success: true,
+        savedToDirectory: true,
+        fileName: saved.fileName,
+        directoryName: saved.directoryName,
+        bytesWritten: saved.bytesWritten,
+      })
+      .catch(() => {});
+  } catch (error) {
+    chrome.runtime
+      .sendMessage({
+        type: "SAVE_TO_DESTINATION_RESPONSE",
+        requestId,
+        success: false,
+        error: { message: error?.message || String(error), code: error?.code || null },
+      })
+      .catch(() => {});
+  } finally {
+    if (blobKey) {
+      try {
+        await idbRemove(blobKey);
+      } catch (_) {}
+    }
+  }
+}
+
+async function saveUrlToDestination(request) {
+  const { requestId, url, fileName, defaultExt = ".mp4" } = request;
+  const abortController = new AbortController();
+  if (requestId) {
+    activeDestinationTransfers.set(requestId, abortController);
+  }
+  let createdFileName = null;
+  let destHandle = null;
+  let writable = null;
+  try {
+    destHandle = await getSavedDestinationHandle();
+    if (!destHandle) {
+      throw new Error("No destination folder selected");
+    }
+    const perm = await queryDestinationPermission(destHandle, { request: false });
+    if (perm !== "granted") {
+      const err = new Error(
+        "Destination folder permission expired. Please re-select or re-authorize the folder in the popup."
+      );
+      err.code = "DESTINATION_PERMISSION_REQUIRED";
+      throw err;
+    }
+
+    const response = await fetch(url, {
+      credentials: "include",
+      signal: abortController.signal,
+    });
+    if (!response.ok) {
+      const err = new Error(`Download failed: ${response.status} ${response.statusText}`);
+      err.httpStatus = response.status;
+      throw err;
+    }
+    if (isManifestLikeUrl(response.url || url)) {
+      throw new Error("Response redirected to a stream manifest instead of media");
+    }
+    const contentType = response.headers?.get?.("Content-Type") || "";
+    if (!isValidMediaContentType(contentType)) {
+      throw new Error(`Unexpected non-media content-type: ${contentType}`);
+    }
+
+    const contentLengthHeader = response.headers?.get?.("Content-Length");
+    const totalBytes = contentLengthHeader ? Number(contentLengthHeader) : 0;
+    let received = 0;
+
+    if (response.body && typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      let validatedFirstChunk = false;
+      let lastProgressAt = 0;
+
+      while (true) {
+        if (abortController.signal.aborted) {
+          try {
+            await reader.cancel("Download cancelled by user");
+          } catch (_) {}
+          throw new Error("Download cancelled by user");
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.length) continue;
+
+        if (!validatedFirstChunk) {
+          validatedFirstChunk = true;
+          if (looksLikeTextOrManifestBytes(value.subarray(0, 2048), contentType)) {
+            try {
+              await reader.cancel("non-media payload");
+            } catch (_) {}
+            throw new Error("Fetched response is text/HTML/manifest instead of media");
+          }
+          const reserved = await reserveUniqueFileHandle(destHandle, fileName, defaultExt);
+          createdFileName = reserved.fileName;
+          writable = await reserved.fileHandle.createWritable({ keepExistingData: false });
+        }
+
+        await writable.write(value);
+        received += value.length;
+
+        const now = Date.now();
+        if (now - lastProgressAt >= 250) {
+          lastProgressAt = now;
+          const pct = totalBytes > 0 ? Math.min(99, (received / totalBytes) * 100) : 25;
+          const mbDone = (received / 1024 / 1024).toFixed(1);
+          const status =
+            totalBytes > 0
+              ? `Downloading... ${mbDone}/${(totalBytes / 1024 / 1024).toFixed(1)} MB`
+              : `Downloading... ${mbDone} MB`;
+          chrome.runtime
+            .sendMessage({
+              type: "MERGE_PROGRESS",
+              requestId,
+              percentage: pct,
+              status,
+              downloaded: received,
+              total: totalBytes || 0,
+              filename: createdFileName || fileName,
+            })
+            .catch(() => {});
+        }
+      }
+
+      if (!writable || received <= 0) {
+        throw new Error("Downloaded media file was empty");
+      }
+      await writable.close();
+      writable = null;
+    } else {
+      const buf = await response.arrayBuffer();
+      if (!buf || buf.byteLength <= 0) {
+        throw new Error("Downloaded media file was empty");
+      }
+      if (looksLikeTextOrManifestBytes(new Uint8Array(buf.slice(0, 2048)), contentType)) {
+        throw new Error("Fetched response is text/HTML/manifest instead of media");
+      }
+      const reserved = await reserveUniqueFileHandle(destHandle, fileName, defaultExt);
+      createdFileName = reserved.fileName;
+      writable = await reserved.fileHandle.createWritable({ keepExistingData: false });
+      await writable.write(buf);
+      await writable.close();
+      writable = null;
+      received = buf.byteLength;
+    }
+
+    chrome.runtime
+      .sendMessage({
+        type: "SAVE_TO_DESTINATION_RESPONSE",
+        requestId,
+        success: true,
+        savedToDirectory: true,
+        fileName: createdFileName,
+        directoryName: String(destHandle.name || "Selected Folder"),
+        bytesWritten: received,
+      })
+      .catch(() => {});
+  } catch (error) {
+    if (writable) {
+      try {
+        await writable.abort();
+      } catch (_) {}
+      writable = null;
+    }
+    if (destHandle && createdFileName) {
+      try {
+        await destHandle.removeEntry(createdFileName);
+      } catch (_) {}
+    }
+    const cancelled =
+      abortController.signal.aborted ||
+      error?.name === "AbortError" ||
+      /cancel/i.test(error?.message || "");
+    chrome.runtime
+      .sendMessage({
+        type: "SAVE_TO_DESTINATION_RESPONSE",
+        requestId,
+        success: false,
+        cancelled,
+        error: {
+          message: cancelled ? "Download cancelled by user" : error?.message || String(error),
+          code: error?.code || null,
+          httpStatus: error?.httpStatus || null,
+        },
+      })
+      .catch(() => {});
+  } finally {
+    if (requestId) {
+      activeDestinationTransfers.delete(requestId);
+    }
+  }
+}
+
 // Initialize the module
 async function initialize() {
   debugLog("🔄 Initializing FastStream offscreen document...");
@@ -2095,6 +2360,24 @@ async function initialize() {
       case "MERGE_SEPARATE_AV_FASTSTREAM":
         __modulesReady.then(() => mergeSeparateAVSegmentsWithFastStream(request)).catch(()=>{});
         break;
+      case "SAVE_IDB_BLOB_TO_DESTINATION":
+        saveIdbBlobToDestination(request).catch(() => {});
+        break;
+      case "SAVE_URL_TO_DESTINATION":
+        saveUrlToDestination(request).catch(() => {});
+        break;
+      case "FASTSTREAM_CANCEL":
+        if (request.requestId && activeDestinationTransfers.has(request.requestId)) {
+          try {
+            activeDestinationTransfers.get(request.requestId).abort(request.reason || "Cancelled");
+          } catch (_) {}
+        }
+        break;
+      case "CHECK_DESTINATION_HANDLE":
+        getDestinationStatus()
+          .then((status) => sendResponse({ success: true, ...status }))
+          .catch((err) => sendResponse({ success: false, error: err?.message || String(err) }));
+        return true;
       case "PING":
         console.log("Received PING, sending PONG");
         sendResponse({ type: "PONG", testId: request.testId });

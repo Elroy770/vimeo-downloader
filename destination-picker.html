@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Choose Download Folder</title>
+    <link rel="stylesheet" href="./styles/styles.css" />
+    <link rel="stylesheet" href="./styles/popup-enhanced.css" />
+    <style>
+      :root {
+        --bg-dark: #14151a;
+        --bg-darker: #1c1e26;
+        --border-dark: #2c2f3b;
+        --input-border: #3a3e4d;
+        --text-primary: #f4f5f8;
+        --text-subtle: #b4b9c7;
+        --text-muted: #848a99;
+        --brand-accent: #5e35b1;
+        --brand-accent-hover: #7147c9;
+        --success: #4caf50;
+        --error: #f44336;
+        --info: #2196f3;
+      }
+      html, body {
+        margin: 0;
+        padding: 0;
+        min-height: 100%;
+        background: var(--bg-dark);
+        color: var(--text-primary);
+      }
+      .picker-shell {
+        padding: 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .picker-title {
+        font-size: 15px;
+        font-weight: 700;
+        margin: 0;
+      }
+      .picker-desc {
+        font-size: 13px;
+        line-height: 1.45;
+        color: var(--text-subtle);
+        margin: 0;
+      }
+      .picker-current {
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border-dark);
+        background: var(--bg-darker);
+        font-size: 12px;
+        color: var(--text-subtle);
+        word-break: break-word;
+      }
+      .picker-current strong {
+        color: var(--text-primary);
+      }
+      .picker-actions {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .picker-btn-row {
+        display: flex;
+        gap: 8px;
+      }
+      .picker-secondary-btn {
+        flex: 1;
+        min-height: 38px;
+        border-radius: 8px;
+        border: 1px solid var(--border-dark);
+        background: var(--bg-darker);
+        color: var(--text-primary);
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .picker-secondary-btn:hover:not(:disabled) {
+        border-color: var(--brand-accent);
+      }
+      .picker-status {
+        font-size: 12px;
+        min-height: 16px;
+        color: var(--text-subtle);
+      }
+      .picker-status.error {
+        color: var(--error);
+      }
+      .picker-status.success {
+        color: var(--success);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="picker-shell">
+      <h2 class="picker-title">Select Download Destination</h2>
+      <p class="picker-desc">
+        Choose a folder in Windows File Explorer. All selected videos, audio files,
+        and subtitles will be saved directly to this folder.
+      </p>
+      <div id="pendingBatchBox" class="picker-current hidden"></div>
+      <div id="currentFolderBox" class="picker-current hidden">
+        Current folder: <strong id="currentFolderName"></strong>
+      </div>
+      <div class="picker-actions">
+        <button id="reauthBtn" class="download-btn hidden" type="button">
+          <span class="btn-text">Grant Access to Saved Folder</span>
+        </button>
+        <button id="browseFolderBtn" class="download-btn" type="button">
+          <span class="btn-text">Open File Explorer Folder Picker</span>
+        </button>
+        <div class="picker-btn-row">
+          <button id="cancelPickerBtn" class="picker-secondary-btn" type="button">
+            Close
+          </button>
+        </div>
+      </div>
+      <div id="pickerStatus" class="picker-status"></div>
+    </div>
+
+    <script type="module" src="destination-picker.js"></script>
+  </body>
+</html>

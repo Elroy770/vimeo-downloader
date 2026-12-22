@@ -55,6 +55,9 @@ function normalizeExt(ext, fallback = ".mp4") {
   return fallback;
 }
 
+const MAX_FILENAME_STEM_LENGTH = 150;
+const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
 export function sanitizeFileName(title, fallbackStem = "Untitled_Video") {
   const fallback =
     String(fallbackStem || "Untitled_Video")
@@ -64,14 +67,25 @@ export function sanitizeFileName(title, fallbackStem = "Untitled_Video") {
 
   if (!title) return fallback;
 
-  const cleaned = String(title)
-    .replace(/[^a-z0-9\s\-_]/gi, "")
-    .replace(/\s+/g, "_")
-    .replace(/_+/g, "_")
-    .replace(/^[_-]+|[_-]+$/g, "")
-    .toLowerCase();
+  // Keep the human-readable title (any language, spaces, case) and only remove what
+  // Windows/Chrome reject: reserved characters, control and bidi-control characters.
+  let cleaned = String(title)
+    .normalize("NFC")
+    .replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+    .replace(/\s*:\s*/g, " - ")
+    .replace(/[\/\\|]/g, "-")
+    .replace(/[<>"?*]/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s._-]+|[\s.]+$/g, "");
 
-  if (!cleaned || !/[a-z0-9]/i.test(cleaned)) {
+  if (cleaned.length > MAX_FILENAME_STEM_LENGTH) {
+    cleaned = Array.from(cleaned).slice(0, MAX_FILENAME_STEM_LENGTH).join("").replace(/[\s.]+$/g, "");
+  }
+  if (WINDOWS_RESERVED_NAMES.test(cleaned)) {
+    cleaned = `_${cleaned}`;
+  }
+
+  if (!cleaned || !/[\p{L}\p{N}]/u.test(cleaned)) {
     return fallback.toLowerCase();
   }
   return cleaned;
@@ -372,4 +386,33 @@ export function markSavePromptShown(options) {
 export function hasSavePromptBeenShown(options) {
   if (!options || typeof options !== "object") return false;
   return Boolean(options._savePromptShown || options.downloadContext?._savePromptShown);
+}
+
+export function markSavedToDestination(options, details = {}) {
+  if (!options || typeof options !== "object") return;
+  options._savedToDestination = true;
+  if (details && typeof details === "object") {
+    options._savedDestinationDetails = details;
+  }
+  if (options.downloadContext && typeof options.downloadContext === "object") {
+    options.downloadContext._savedToDestination = true;
+    if (details && typeof details === "object") {
+      options.downloadContext._savedDestinationDetails = details;
+    }
+  }
+}
+
+export function hasSavedToDestination(options) {
+  if (!options || typeof options !== "object") return false;
+  return Boolean(options._savedToDestination || options.downloadContext?._savedToDestination);
+}
+
+export function buildIndexedFilenameCandidate(fileName, index = 0, defaultExt = ".mp4") {
+  const safeName = sanitizeDownloadFilename(fileName, defaultExt);
+  const idx = Number.isInteger(index) && index > 0 ? index : 0;
+  if (idx === 0) return safeName;
+  const extMatch = safeName.match(/\.[a-z0-9]{2,5}$/i);
+  const ext = extMatch ? extMatch[0] : "";
+  const stem = extMatch ? safeName.slice(0, -ext.length) : safeName;
+  return `${stem} (${idx})${ext}`;
 }
